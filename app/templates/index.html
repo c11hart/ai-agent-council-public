@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Council — multi-model deliberation</title>
+  <link rel="icon" href="/static/images/mark.svg" />
+  <link rel="stylesheet" href="/static/css/app.css?v=2026122001" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand"><img src="/static/images/mark.svg" width="35" height="35" alt="" />Council</div>
+      <div class="topbar-actions">
+        <button type="button" class="nav-btn" id="open-history" aria-label="History" title="History" aria-expanded="false" aria-controls="history-drawer">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v5h5M3.4 10a9 9 0 1 1 1 6M12 7v5l3 2"/></svg>
+          <span>History</span>
+        </button>
+        <button type="button" class="nav-btn" id="open-connections" aria-label="Connections" title="Connections" aria-expanded="false" aria-controls="connections-drawer">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m14 8 4-4m-1 7 4-4M9 8l7 7m-5-5-4 4a3.5 3.5 0 0 0 5 5l4-4M7 19l-3 3"/></svg>
+          <span>Connections</span>
+        </button>
+        <button type="button" class="icon-btn" id="theme-switch" aria-label="Switch to light theme" title="Switch to light theme">
+          <svg class="icon sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></svg>
+          <svg class="icon moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 13A9 9 0 1 1 11 3a7 7 0 0 0 10 10Z"/></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="stage">
+    <p id="auth-required" class="notice" role="alert" hidden></p>
+    <section class="compose" aria-label="Ask the council">
+      <div class="intro">
+        <div>
+          <h1 id="prompt-label">Ask the <em>council</em></h1>
+          <p>Compare perspectives from multiple AI models.</p>
+        </div>
+        <img class="orbits" src="/static/images/orbits.svg" width="560" height="220" alt="" />
+      </div>
+
+      <div class="composer">
+        <div class="prompt-area">
+          <textarea
+            id="prompt"
+            aria-labelledby="prompt-label"
+            rows="4"
+            placeholder="Ask a question, share a plan, or stress-test an idea…"
+            aria-keyshortcuts="Meta+Enter Control+Enter"
+          ></textarea>
+          <button type="button" class="icon-btn" id="expand-prompt" aria-label="Expand editor" title="Expand editor" aria-expanded="false" aria-controls="prompt">
+            <svg class="icon expand" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6m0-6-7 7m-3 9H4v-6m0 6 7-7"/></svg>
+            <svg class="icon collapse" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 10h-6V4m0 6 6-6M4 14h6v6m0-6-6 6"/></svg>
+          </button>
+        </div>
+        <div class="composer-bar">
+          <div class="compose-controls">
+            <label class="effort-control" title="Reasoning depth for each councilor and the chair">
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path stroke-width="2.6" d="M4 19v-3m5 3v-7m5 7V8m5 11V4"/></svg>
+              <select id="effort" aria-label="Reasoning effort">
+                <option value="low">Low effort</option>
+                <option value="medium">Medium effort</option>
+                <option value="high" selected>High effort</option>
+                <option value="max">Max effort</option>
+              </select>
+              <svg class="icon chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+            </label>
+            <label class="toggle" title="Run a second round so councilors can review each other’s answers and revise their own">
+              <input type="checkbox" id="debate" />
+              <span>Debate<span class="long-label"> round</span></span>
+            </label>
+            <label class="toggle" title="Ask the chair to synthesize the councilors’ answers into one verdict">
+              <input type="checkbox" id="synthesize" checked aria-describedby="chair-name" />
+              <span>Chair synthesis</span>
+            </label>
+          </div>
+          <div class="compose-actions">
+            <button type="button" class="ghost-btn" id="cancel-run" hidden>Cancel</button>
+            <button type="button" class="primary-btn" id="deliberate-btn" aria-keyshortcuts="Meta+Enter Control+Enter">
+              <span>Convene</span>
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+            </button>
+          </div>
+        </div>
+      </div>
+      <div class="run-info">
+        <span class="chair-info" id="chair-info" hidden>
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m3 6 5 5 4-7 4 7 5-5-2 10H5L3 6Zm3 14h12"/></svg>
+          <span id="chair-name"></span>
+        </span>
+        <span class="keyboard-hint" aria-hidden="true"><kbd id="modifier-key">Ctrl</kbd><kbd>↵</kbd> to convene</span>
+      </div>
+      <p class="status" id="status" role="status" aria-live="polite"></p>
+      <div id="progress" class="progress" hidden>
+        <p id="elapsed" class="meta" aria-live="off"></p>
+        <ul id="progress-seats" aria-label="Council progress" aria-live="polite"></ul>
+      </div>
+
+      <div id="council-config" hidden>
+        <div class="members-head">
+          <h2>Councilors <span id="selection-count" aria-live="polite"></span></h2>
+          <details id="roles-panel" class="roles-panel" hidden>
+            <summary id="roles-summary">Councilor roles <span id="roles-count" class="roles-count"></span></summary>
+            <div class="role-content">
+              <p class="roles-lede">Give each councilor a perspective. Roles are saved in this browser and shared with the chair and debate participants.</p>
+              <div id="role-list" class="role-list"></div>
+            </div>
+          </details>
+        </div>
+        <p class="selection-help" id="selection-help"></p>
+        <div class="councilor-picks" id="councilor-picks" role="group" aria-label="Councilors" aria-describedby="selection-help"></div>
+      </div>
+      <datalist id="role-suggestions">
+        <option value="Devil's advocate"></option>
+        <option value="Skeptic"></option>
+        <option value="Pragmatist"></option>
+        <option value="Optimist"></option>
+        <option value="Risk analyst"></option>
+        <option value="Domain expert"></option>
+        <option value="First-principles thinker"></option>
+        <option value="User advocate"></option>
+        <option value="Security reviewer"></option>
+        <option value="Cost-conscious CFO"></option>
+      </datalist>
+    </section>
+
+    <section class="results" id="results" tabindex="-1" aria-label="Deliberation results" hidden>
+      <div class="question-block">
+        <div class="question-heading">
+          <h2>Question</h2>
+          <button type="button" class="ghost-btn tiny" id="back-to-prompt">Back to editor ↑</button>
+        </div>
+        <p id="result-question"></p>
+      </div>
+      <div id="result-warnings" role="status" hidden></div>
+      <div class="usage-bar" id="usage-bar" hidden></div>
+
+      <article class="verdict" id="verdict-block" hidden>
+        <header>
+          <div>
+            <h2>Verdict</h2>
+            <p class="meta" id="verdict-meta"></p>
+          </div>
+          <button type="button" class="ghost-btn tiny copy-btn" id="verdict-copy">Copy</button>
+        </header>
+        <div id="verdict-body"></div>
+      </article>
+
+      <div class="replies-head">
+        <h2 class="replies-title">Councilors</h2>
+        <button type="button" class="ghost-btn tiny" id="compare-toggle" aria-pressed="false">
+          Compare
+        </button>
+      </div>
+      <div class="replies" id="replies"></div>
+      <div id="rounds" hidden></div>
+    </section>
+  </main>
+
+  <aside class="drawer drawer-left" id="history-drawer" role="dialog" aria-modal="true" aria-labelledby="history-title" aria-hidden="true" inert>
+    <div class="drawer-panel">
+      <header class="drawer-head">
+        <h2 id="history-title">History</h2>
+        <button type="button" class="ghost-btn tiny" id="close-history" aria-label="Close">Close</button>
+      </header>
+      <p class="drawer-lede">Past deliberations, stored locally on this machine.</p>
+      <p id="history-status" class="status" role="status"></p>
+      <div id="history-list" class="history-list"></div>
+      <nav class="history-pagination" aria-label="History pages">
+        <button type="button" class="ghost-btn tiny" id="history-prev" aria-disabled="true">Previous</button>
+        <span id="history-page" class="meta"></span>
+        <button type="button" class="ghost-btn tiny" id="history-next" aria-disabled="true">Next</button>
+      </nav>
+    </div>
+  </aside>
+
+  <aside class="drawer" id="connections-drawer" role="dialog" aria-modal="true" aria-labelledby="connections-title" aria-hidden="true" inert>
+    <div class="drawer-panel">
+      <header class="drawer-head">
+        <h2 id="connections-title">Connections</h2>
+        <button type="button" class="ghost-btn tiny" id="close-connections" aria-label="Close">Close</button>
+      </header>
+      <p class="drawer-lede">
+        Use an API key or a signed-in subscription CLI. Credentials stay encrypted on this machine. Testing a connection sends a real request to the default model and may incur usage.
+      </p>
+      <p id="connection-status" class="status" role="status"></p>
+      <div id="vault-recovery" class="notice" hidden>
+        <h3>Saved connections need recovery</h3>
+        <p id="vault-error"></p>
+        <p>Restore the original vault.key alongside credentials.vault to recover your saved connections, or reset and reconnect each provider. Reset keeps a backup of the vault files and preserves history.</p>
+        <button type="button" class="ghost-btn" id="reset-connections">Reset saved connections</button>
+      </div>
+      <div id="provider-list" class="provider-list"></div>
+    </div>
+  </aside>
+
+  <dialog id="key-dialog" aria-labelledby="key-dialog-title" aria-describedby="key-dialog-note">
+    <form method="dialog" id="key-form">
+      <h3 id="key-dialog-title">Connect with API key</h3>
+      <p class="dialog-note" id="key-dialog-note"></p>
+      <p id="key-error" class="error" role="alert"></p>
+      <label>
+        API key
+        <input type="password" id="api-key-input" autocomplete="off" required />
+      </label>
+      <label>
+        Label <span class="optional">(optional)</span>
+        <input type="text" id="api-key-label" placeholder="Personal" />
+      </label>
+      <menu>
+        <button type="submit" class="primary-btn" value="connect">Save</button>
+        <button type="button" class="ghost-btn" id="cancel-key">Cancel</button>
+      </menu>
+      <input type="hidden" id="api-key-provider" />
+    </form>
+  </dialog>
+
+  <script src="/static/js/app.js?v=2026122001" type="module"></script>
+</body>
+</html>

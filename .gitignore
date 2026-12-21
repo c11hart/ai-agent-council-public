@@ -1,0 +1,28 @@
+# Local secrets — never commit
+.env
+.env.*
+!.env.example
+data/
+*.pem
+*.key
+*.vault
+*.token
+*.db
+*.sqlite
+*.sqlite3
+*.log
+
+# Local tooling
+.claude/
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.Python
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
