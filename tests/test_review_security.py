@@ -197,7 +197,8 @@ class CliIsolationTests(HermeticAsyncTestCase):
                 # The process name can contain spaces, so split after its ).
                 if status.read_text().rsplit(")", 1)[1].strip().startswith("Z"):
                     return False
-            except FileNotFoundError:
+            except (FileNotFoundError, ProcessLookupError):
+                # It ended before the file was opened, or before it was read.
                 return False
         try:
             os.kill(pid, 0)
@@ -251,6 +252,28 @@ class CliIsolationTests(HermeticAsyncTestCase):
         with self.assertRaises(asyncio.CancelledError):
             await task
         self.assertTrue(pid_file.exists())
+        await self._assert_tree_dead(json.loads(pid_file.read_text()))
+
+    async def test_cancel_while_the_cli_is_starting_kills_what_it_started(self):
+        script, pid_file = self._descendant_script()
+        create = asyncio.create_subprocess_exec
+
+        async def slow_start(*argv, **options):
+            process = await create(*argv, **options)
+            await asyncio.sleep(2)
+            return process
+
+        with patch.object(asyncio, "create_subprocess_exec", slow_start):
+            task = asyncio.create_task(
+                run_cli([sys.executable, str(script)], timeout=30)
+            )
+            for _ in range(180):
+                if pid_file.exists() and pid_file.read_text():
+                    break
+                await asyncio.sleep(0.01)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
         await self._assert_tree_dead(json.loads(pid_file.read_text()))
 
 

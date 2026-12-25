@@ -8,6 +8,44 @@ export function storageSet(key, value) {
   try { globalThis.localStorage.setItem(key, value); } catch { /* Storage is optional. */ }
 }
 
+// An unsent question, kept in this tab only while it is away at Google.
+const DRAFT_KEY = "council.draft";
+export function saveDraft(text) {
+  try { globalThis.sessionStorage.setItem(DRAFT_KEY, text); } catch { /* Storage is optional. */ }
+}
+
+export function takeDraft() {
+  try {
+    const text = globalThis.sessionStorage.getItem(DRAFT_KEY);
+    globalThis.sessionStorage.removeItem(DRAFT_KEY);
+    return text;
+  } catch { return null; }
+}
+
+// The sign-in callback redirects here with one of these codes. Anyone can
+// write that address, so the page shows only its own text.
+const GOOGLE_ERRORS = {
+  cancelled: "Google sign-in was cancelled. Nothing was changed.",
+  expired: "That Google sign-in expired or was already used. Start Google sign-in again.",
+  changed: "The Google connection changed during sign-in. Start Google sign-in again.",
+  rejected: "Google refused the sign-in. Check GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET and GOOGLE_REDIRECT_URI in .env. The terminal where the council is running shows the reason.",
+  unreachable: "The council could not reach Google. Check your internet connection, then start Google sign-in again.",
+  unsaved: "Google sign-in worked, but the connection could not be saved. The terminal where the council is running shows the reason.",
+  failed: "Google sign-in did not finish. Start it again.",
+};
+// What to tell the user after Google sends the browser back, or null if it
+// did not. A claimed success is checked against the loaded connections.
+export function signInResult(params, providers) {
+  if (params.has("google_error")) {
+    const code = params.get("google_error");
+    return Object.hasOwn(GOOGLE_ERRORS, code) ? GOOGLE_ERRORS[code] : GOOGLE_ERRORS.failed;
+  }
+  if (params.get("connected") !== "google") return null;
+  const google = providers.find((provider) => provider.id === "google");
+  return google?.connected && google.mode === "oauth" ? "google connected via OAuth"
+    : "Google is not connected through sign-in. To connect it, start Google sign-in again.";
+}
+
 export function errorMessage(data, fallback = "Request failed") {
   const detail = data?.detail ?? data?.error ?? data;
   if (typeof detail === "string" && detail.trim()) return detail;
@@ -50,7 +88,11 @@ export function takeLaunchToken(win = globalThis) {
 // with an HMAC of the token. Without a valid answer nothing more is sent.
 const LAUNCH_REQUIRED = "Open the launch link printed in the terminal where the council is running.";
 export const SERVER_UNPROVEN = `The server at this address does not hold this browser's launch token, so nothing was sent to it. ${LAUNCH_REQUIRED}`;
-function launchRefusal(detail) {
+// `localhost` reaches two addresses, and only `python -m app.main` holds both.
+// Under another launcher the council refuses it, and prints no link either.
+const LOCALHOST_HINT = " If you started the council with uvicorn, open it at 127.0.0.1 instead of localhost.";
+function launchRefusal(reason, location) {
+  const detail = reason + (location.hostname === "localhost" ? LOCALHOST_HINT : "");
   return new Response(JSON.stringify({ detail, auth_required: true }), { status: 401, headers: { "content-type": "application/json" } });
 }
 const encoder = new TextEncoder();
@@ -95,7 +137,7 @@ async function challengeStale(response) {
 export async function sessionFetch(url, options = {}, token = null, { fetch: send = globalThis.fetch, location = globalThis.location, crypto = globalThis.crypto } = {}) {
   // Storage may have disappeared while the key dialog or composer was open.
   // Without a token there is no way to verify the recipient of the request.
-  if (!token) return launchRefusal(LAUNCH_REQUIRED);
+  if (!token) return launchRefusal(LAUNCH_REQUIRED, location);
   if (!crypto?.subtle) {
     throw Object.assign(new Error("This browser cannot sign the council's requests (Web Crypto is unavailable). Open the council at the printed link's address."), { name: "SigningUnavailable" });
   }
@@ -103,7 +145,7 @@ export async function sessionFetch(url, options = {}, token = null, { fetch: sen
   const method = (options.method || "GET").toUpperCase();
   for (let attempt = 0; ; attempt += 1) {
     const nonce = await challengeNonce(token, { send, host: location.host, crypto, signal: options.signal });
-    if (!nonce) return launchRefusal(SERVER_UNPROVEN);
+    if (!nonce) return launchRefusal(SERVER_UNPROVEN, location);
     const proof = await tokenMac(token, ["council-request", nonce, method, target.pathname + target.search, location.host], crypto.subtle);
     const response = await send(url, { ...options, headers: { ...options.headers, Authorization: `Council ${nonce}.${proof}` } });
     if (attempt || !(await challengeStale(response))) return response;
@@ -124,14 +166,19 @@ export async function authRequiredMessage(response) {
 // Default seats that a newer model replaced. A saved choice of the old model
 // moves to its successor rather than to the provider's first seat.
 const SEAT_SUCCESSORS = new Map([
+  ["gpt-5.6-sol", "gpt-6-sol"],
   ["gpt-6-sol", "gpt-6.1-sol"],
   ["gpt-6.1-sol", "gpt-6.2-sol"],
   ["gpt-5.6-terra", "gpt-6.1-terra"],
+  ["gpt-5.6-luna", "gpt-6-luna"],
   ["gpt-6-astra", "gpt-6.3-astra"],
+  ["claude-opus-4-8", "claude-opus-5-5"],
   ["claude-sonnet-5", "claude-sonnet-5-5"],
+  ["claude-fable-5", "claude-fable-5-1"],
   ["claude-fable-5-1", "claude-fable-5-2"],
   ["gemini-3.1-pro-preview", "gemini-4-carbon"],
   ["gemini-3.8-flash", "gemini-4-hydrogen"],
+  ["grok-4.5", "grok-4.7"],
 ]);
 
 // A browser can skip releases. Stop at the first model a custom council keeps.
@@ -248,7 +295,10 @@ export function localTimestamp(value) {
 export function replyNotices(reply) {
   const raw = reply.raw || {};
   const notices = [];
-  if (reply.truncated || raw.truncated) notices.push("Truncated: the model reached an output limit. This answer is incomplete.");
+  if (reply.truncated || raw.truncated) {
+    const limit = raw.stop_reason === "model_context_window_exceeded" ? "filled its context window" : "reached an output limit";
+    notices.push(`Truncated: the model ${limit}. This answer is incomplete.`);
+  }
   if (raw.requested_model && raw.requested_model !== reply.model) notices.push(`Requested ${raw.requested_model}; served ${reply.model || "an unspecified model"}.`);
   if (raw.served_model && raw.served_model !== reply.model) notices.push(`Served model: ${raw.served_model}.`);
   for (const warning of [reply.warning, raw.warning, ...(Array.isArray(raw.warnings) ? raw.warnings : [])]) {
@@ -300,6 +350,8 @@ export function progressKey(event) {
   return event.type.startsWith("chair_") ? `chair:${event.attempt ?? 0}` : `${event.round_index}:${event.provider}:${event.model}`;
 }
 
+const INTERRUPTED = "Connection ended before the council finished. The run may not have been saved.";
+
 export async function readEvents(response, onEvent) {
   if (!response.ok || !response.headers.get("content-type")?.includes("application/x-ndjson")) {
     const data = await responseJson(response);
@@ -309,15 +361,25 @@ export async function readEvents(response, onEvent) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffered = "";
-  const consume = (line) => {
+  const consume = (line, last = false) => {
     if (!line.trim()) return false;
-    const event = JSON.parse(line);
+    let event;
+    try { event = JSON.parse(line); } catch (error) {
+      // A connection lost partway through an event leaves half a line.
+      throw last ? new Error(INTERRUPTED, { cause: error }) : error;
+    }
     onEvent(event);
     return event.type === "result";
   };
+  // Browsers report a lost connection as "network error" or "Load failed".
+  const read = async () => {
+    try { return await reader.read(); } catch (error) {
+      throw error?.name === "AbortError" ? error : new Error(INTERRUPTED, { cause: error });
+    }
+  };
   try {
     while (true) {
-      const { value, done } = await reader.read();
+      const { value, done } = await read();
       buffered += decoder.decode(value, { stream: !done });
       let newline;
       while ((newline = buffered.indexOf("\n")) !== -1) {
@@ -327,7 +389,7 @@ export async function readEvents(response, onEvent) {
       }
       if (done) break;
     }
-    if (!consume(buffered)) throw new Error("Connection ended before the council finished. The run may not have been saved.");
+    if (!consume(buffered, true)) throw new Error(INTERRUPTED);
   } finally {
     // The source may wait on its own cleanup. Don't hold the final answer
     // until it responds to cancellation.

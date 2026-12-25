@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 
 from openai import AsyncOpenAI
@@ -13,15 +14,19 @@ from app.providers import (
     InferenceUsage,
     LLMProvider,
     ProviderReply,
+    redact,
 )
 from app.providers.cli_runner import (
     codex_features,
+    codex_login_home,
     private_workspace,
     render_cli_messages,
     resolve_cli,
     run_cli,
 )
 from app.providers.retry import with_backoff
+
+BASE_URL = "https://api.openai.com/v1"
 
 # Without this switch Codex can run commands, so its absence fails closed.
 _CODEX_REQUIRED_DISABLES = ("shell_tool",)
@@ -60,7 +65,8 @@ _CODEX_OPTIONAL_DISABLES = (
 _CODEX_CONFIG = (
     'web_search="disabled"',
     "tools.experimental_request_user_input.enabled=false",
-    # No AGENTS.md, and no project root above the private workspace.
+    # No project AGENTS.md, and no project root above the private workspace.
+    # codex_login_home keeps out the personal one.
     "project_doc_max_bytes=0",
     "project_root_markers=[]",
 )
@@ -99,6 +105,41 @@ def _usage_tokens(resp: object) -> tuple[int, int]:
     return int(
         inp if inp is not None else getattr(usage, "prompt_tokens", 0) or 0
     ), int(out if out is not None else getattr(usage, "completion_tokens", 0) or 0)
+
+
+def api_client(
+    credential: ProviderCredential, *, base_url: str, timeout: float
+) -> AsyncOpenAI:
+    """An SDK client that ignores exported OPENAI_* settings.
+
+    OPENAI_BASE_URL, OPENAI_ORG_ID, OPENAI_PROJECT_ID and OPENAI_CUSTOM_HEADERS
+    are often exported for other tools. The SDK would send this connection's
+    key and prompts to that address, and those headers to xAI as well.
+    """
+    client = AsyncOpenAI(
+        api_key=credential.secret,
+        base_url=base_url,
+        timeout=timeout,
+        # with_backoff owns retries; SDK-level retries would compound.
+        max_retries=0,
+    )
+    client.organization = client.project = None
+    client._custom_headers = {}
+    return client
+
+
+def _cache_options(model: str) -> dict:
+    """Turn off prompt caching where writing to the cache costs extra.
+
+    From GPT-5.6 on, OpenAI caches long prompts by default and bills the write
+    at 1.25x the input rate, which most council prompts, sent once, never earn
+    back. Older models write for free, and the option is not documented for them.
+    """
+    match = re.match(r"gpt-(\d+)(?:\.(\d+))?(?![\d.])", model)
+    if not match or (int(match[1]), int(match[2] or 0)) < (5, 6):
+        return {}
+    # With no explicit breakpoint in the request, nothing is cached.
+    return {"prompt_cache_options": {"mode": "explicit"}}
 
 
 def _api_effort(model: str, effort: str) -> str:
@@ -212,14 +253,16 @@ class OpenAIProvider(LLMProvider):
                     )
                     if system.strip():
                         argv += ["-c", f"developer_instructions={_toml_string(system)}"]
-                    await run_cli(
-                        argv,
-                        stdin_text=render_cli_messages(
-                            [m for m in messages if m.role != "system"]
-                        ),
-                        timeout=settings.request_timeout_seconds,
-                        cwd=cwd,
-                    )
+                    with codex_login_home(cwd) as login_env:
+                        await run_cli(
+                            argv,
+                            stdin_text=render_cli_messages(
+                                [m for m in messages if m.role != "system"]
+                            ),
+                            timeout=settings.request_timeout_seconds,
+                            cwd=cwd,
+                            extra_env=login_env,
+                        )
                     content = (
                         out_file.read_text("utf-8", "replace").strip()
                         if out_file.exists()
@@ -239,10 +282,10 @@ class OpenAIProvider(LLMProvider):
                 )
             if credential.mode != AuthMode.API_KEY:
                 raise ValueError("OpenAI requires an API key or Codex CLI login.")
-            async with AsyncOpenAI(
-                api_key=credential.secret,
+            async with api_client(
+                credential,
+                base_url=BASE_URL,
                 timeout=settings.request_timeout_seconds,
-                max_retries=0,
             ) as client:
                 usage_state.started = True
                 resp = await with_backoff(
@@ -259,6 +302,7 @@ class OpenAIProvider(LLMProvider):
                             if m.role != "system"
                         ],
                         store=False,
+                        **_cache_options(model_name),
                     ),
                     timeout_seconds=settings.request_timeout_seconds,
                 )
@@ -287,7 +331,7 @@ class OpenAIProvider(LLMProvider):
                 model=usage_state.model or model_name,
                 content="",
                 latency_ms=int((time.perf_counter() - started) * 1000),
-                error=str(exc) or "OpenAI request timed out.",
+                error=redact(str(exc), credential) or "OpenAI request timed out.",
                 input_tokens=usage_state.input_tokens,
                 output_tokens=usage_state.output_tokens,
                 billing="subscription"

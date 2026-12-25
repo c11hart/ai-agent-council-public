@@ -9,7 +9,12 @@ from app.auth import AuthMode, ProviderCredential
 from app.providers import CouncilMessage, anthropic_provider
 from tests.support import HermeticAsyncTestCase, mock_provider_http
 
-MODELS = ("claude-fable-5-2", "claude-haiku-5-5")
+MODELS = (
+    "claude-fable-5-2",
+    "claude-opus-5-6",
+    "claude-sonnet-5-6",
+    "claude-haiku-5-5",
+)
 
 
 class AnthropicModelTests(HermeticAsyncTestCase):
@@ -50,7 +55,7 @@ class AnthropicModelTests(HermeticAsyncTestCase):
                         body = json.loads(request.content)
                         self.assertEqual(body["thinking"], {"type": "adaptive"})
                         self.assertEqual(body["output_config"], {"effort": level})
-                        if model == "claude-fable-5-2":
+                        if model != "claude-haiku-5-5":
                             self.assertEqual(body["fallbacks"], "default")
                             self.assertIn(
                                 "server-side-fallback-2026-07-01",

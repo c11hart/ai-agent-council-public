@@ -18,6 +18,7 @@ from app.providers import (
     InferenceUsage,
     LLMProvider,
     ProviderReply,
+    redact,
 )
 from app.providers.cli_runner import (
     cli_supports,
@@ -31,6 +32,8 @@ from app.providers.retry import with_backoff
 _XHIGH_MODELS = frozenset({"gemini-4-neon", "gemini-4-hydrogen"})
 _EFFORT_MAP = {"low": "low", "medium": "medium", "high": "high", "max": "high"}
 
+BASE_URL = "https://generativelanguage.googleapis.com"
+
 # Keep the app's default consistent even on Carbon, which defaults to medium.
 DEFAULT_THINKING_LEVEL = "high"
 
@@ -40,6 +43,15 @@ def _generation_config(model: str, effort: str | None) -> dict[str, dict[str, st
     if effort == "max" and model in _XHIGH_MODELS:
         level = "xhigh"
     return {"thinkingConfig": {"thinkingLevel": level}}
+
+
+def _cache_control(model: str) -> dict[str, dict[str, str]]:
+    """Turn off Gemini 4 cache writes, on by default for long prompts.
+
+    Google bills them at 1.25x the input rate from January 12, 2027, which most
+    council prompts, sent once, never earn back. Earlier models write for free.
+    """
+    return {"cacheControl": {"mode": "OFF"}} if model.startswith("gemini-4") else {}
 
 
 def validate_antigravity(binary: str) -> None:
@@ -53,14 +65,32 @@ class _MissingGoogleModel(httpx.HTTPStatusError):
     code = "model_not_found"
 
 
-def _raise_google_error(response: httpx.Response) -> None:
+def _oauth_error(response: httpx.Response) -> str | None:
+    """The `error` code of a failed OAuth token request, such as invalid_grant."""
+    try:
+        error = response.json().get("error")
+    except (ValueError, AttributeError):
+        return None
+    return error if isinstance(error, str) else None
+
+
+def _raise_google_error(
+    response: httpx.Response, credential: ProviderCredential
+) -> None:
+    """Raise Google's own explanation. `credential` is the one the request used:
+    after a token refresh, callers further up know only the older tokens."""
     if response.is_error:
         status = None
         try:
-            error = response.json().get("error", {})
-            detail = error.get("message") if isinstance(error, dict) else str(error)
+            data = response.json()
+            error = data.get("error", {})
             if isinstance(error, dict):
+                detail = error.get("message")
                 status = error.get("status")
+            else:
+                # OAuth endpoints send a code and a separate description.
+                described = data.get("error_description")
+                detail = f"{error}: {described}" if described else str(error)
         except (ValueError, AttributeError):
             detail = response.text
         error_type = httpx.HTTPStatusError
@@ -70,8 +100,15 @@ def _raise_google_error(response: httpx.Response) -> None:
             and response.request.url.path.endswith(":generateContent")
         ):
             error_type = _MissingGoogleModel
+        text = redact(str(detail or response.reason_phrase), credential)[:600]
+        if (
+            response.status_code == 401
+            and credential.mode == AuthMode.OAUTH
+            and response.request.url.path.endswith(":generateContent")
+        ):
+            text += " Reconnect Google in Connections."
         raise error_type(
-            f"Google HTTP {response.status_code}: {str(detail or response.reason_phrase)[:600]}",
+            f"Google HTTP {response.status_code}: {text}",
             request=response.request,
             response=response,
         )
@@ -157,7 +194,11 @@ class GoogleProvider(LLMProvider):
                     "grant_type": "refresh_token",
                 },
             )
-            _raise_google_error(resp)
+            if resp.is_error and _oauth_error(resp) == "invalid_grant":
+                raise RuntimeError(
+                    "Google sign-in expired or was revoked; reconnect Google in Connections."
+                )
+            _raise_google_error(resp, credential)
             data = resp.json()
             updated_refresh = data.get("refresh_token") or refresh
             updated = replace(
@@ -222,14 +263,12 @@ class GoogleProvider(LLMProvider):
         payload: dict = {
             "contents": contents,
             "generationConfig": _generation_config(model, effort),
+            **_cache_control(model),
         }
         if system:
             payload["systemInstruction"] = {"parts": [{"text": system}]}
 
-        url = (
-            "https://generativelanguage.googleapis.com/v1beta/models/"
-            f"{quote(model, safe='')}:generateContent"
-        )
+        url = f"{BASE_URL}/v1beta/models/{quote(model, safe='')}:generateContent"
         async with httpx.AsyncClient(
             timeout=settings.request_timeout_seconds
         ) as client:
@@ -245,7 +284,7 @@ class GoogleProvider(LLMProvider):
                     },
                     json=payload,
                 )
-                _raise_google_error(response)
+                _raise_google_error(response, credential)
                 usage_state.response_received = True
                 data = response.json()
                 usage = data.get("usageMetadata") or {}
@@ -392,9 +431,14 @@ class GoogleProvider(LLMProvider):
                         )
                     ]
                 settings = get_settings()
+                # Explicit values stop the SDK from following an exported
+                # GOOGLE_GEMINI_BASE_URL or GOOGLE_GENAI_USE_VERTEXAI, which
+                # would send this key and the prompts somewhere else.
                 client = genai.Client(
+                    vertexai=False,
                     api_key=credential.secret,
                     http_options=types.HttpOptions(
+                        base_url=f"{BASE_URL}/",
                         api_version="v1beta",
                         timeout=int(settings.request_timeout_seconds * 1000),
                     ),
@@ -405,7 +449,8 @@ class GoogleProvider(LLMProvider):
                     system_instruction=system or None,
                     http_options=types.HttpOptions(
                         extra_body={
-                            "generationConfig": _generation_config(model_name, effort)
+                            "generationConfig": _generation_config(model_name, effort),
+                            **_cache_control(model_name),
                         }
                     ),
                 )
@@ -479,7 +524,7 @@ class GoogleProvider(LLMProvider):
                 model=usage_state.model or model_name,
                 content="",
                 latency_ms=int((time.perf_counter() - started) * 1000),
-                error=str(exc) or "Google request timed out.",
+                error=redact(str(exc), credential) or "Google request timed out.",
                 input_tokens=usage_state.input_tokens,
                 output_tokens=usage_state.output_tokens,
                 billing="subscription"

@@ -101,6 +101,8 @@ class _IsolatedEnvironment:
                 )
             )
             stack.enter_context(patch.object(main, "_launch_announced", True))
+            # Connecting is blocked below, so nothing is found listening.
+            stack.enter_context(patch.object(main, "_answers", lambda *_: False))
             if hasattr(cli_runner, "_SCRATCH"):
                 stack.enter_context(
                     patch.object(cli_runner, "_SCRATCH", data / "cli-scratch")
@@ -160,6 +162,15 @@ def cli_workspace_base(home: Path) -> Path:
     """Where CLI workspaces must live for this HOME (XDG_CACHE_HOME unset)."""
     cache = home / "Library" / "Caches" if sys.platform == "darwin" else home / ".cache"
     return cache / "ai-agent-council" / "cli-work"
+
+
+def sign_in_codex() -> Path:
+    """A fake Codex login in the test's HOME, which subscription mode needs."""
+    login = Path.home() / ".codex" / "auth.json"
+    login.parent.mkdir(mode=0o700, exist_ok=True)
+    login.write_text('{"fake": "login"}')
+    login.chmod(0o600)
+    return login
 
 
 @contextmanager

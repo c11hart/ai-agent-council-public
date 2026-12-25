@@ -3,8 +3,6 @@ from __future__ import annotations
 import re
 import time
 
-from openai import AsyncOpenAI
-
 from app.auth import ProviderCredential
 from app.config import get_settings
 from app.model_catalog import PROVIDER_DEFAULTS
@@ -13,8 +11,9 @@ from app.providers import (
     InferenceUsage,
     LLMProvider,
     ProviderReply,
+    redact,
 )
-from app.providers.openai_provider import _response_text, _usage_tokens
+from app.providers.openai_provider import _response_text, _usage_tokens, api_client
 from app.providers.retry import with_backoff
 
 # Grok reasoning effort: low | medium | high, plus "xhigh" from grok-4.6 on.
@@ -59,12 +58,10 @@ class GrokProvider(LLMProvider):
             kwargs: dict = {}
             if effort:
                 kwargs["reasoning"] = {"effort": _effort_for(model_name, effort)}
-            async with AsyncOpenAI(
-                api_key=credential.secret,
+            async with api_client(
+                credential,
                 base_url="https://api.x.ai/v1",
                 timeout=settings.request_timeout_seconds,
-                # with_backoff owns retries; SDK-level retries would compound.
-                max_retries=0,
             ) as client:
                 usage_state.started = True
                 resp = await with_backoff(
@@ -104,7 +101,7 @@ class GrokProvider(LLMProvider):
                 model=usage_state.model or model_name,
                 content="",
                 latency_ms=int((time.perf_counter() - started) * 1000),
-                error=str(exc) or "xAI request timed out.",
+                error=redact(str(exc), credential) or "xAI request timed out.",
                 input_tokens=usage_state.input_tokens,
                 output_tokens=usage_state.output_tokens,
                 raw=usage_state.error_details(exc),

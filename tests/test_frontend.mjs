@@ -5,7 +5,7 @@ import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createContext, runInContext } from "node:vm";
 import { renderMarkdown } from "../app/static/js/markdown.js";
-import { storageGet, storageSet, responseJson, takeLaunchToken, sessionFetch, SERVER_UNPROVEN, authRequiredMessage, migrateSelection, MAX_ROLE_LENGTH, roleLine, normalizeRole, loadRoles, councilorRequest, localTimestamp, replyNotices, chairNotices, progressKey, readEvents } from "../app/static/js/ui-utils.js";
+import { storageGet, storageSet, responseJson, takeLaunchToken, sessionFetch, SERVER_UNPROVEN, authRequiredMessage, migrateSelection, MAX_ROLE_LENGTH, roleLine, normalizeRole, loadRoles, councilorRequest, localTimestamp, replyNotices, chairNotices, progressKey, readEvents, saveDraft, takeDraft, signInResult } from "../app/static/js/ui-utils.js";
 
 test("Markdown preserves safe links, nested emphasis and code without rewriting generated tags", () => {
   const html = renderMarkdown('[**bold** and _italic_](https://example.com/a_b_(c)?x=1&y=2) and __bold *inside*__\n\n`<script>` \0' + '0\0');
@@ -347,7 +347,7 @@ test("Responses with a session do not show the launch-link banner", async () => 
 
 test("The launch-link banner is an alert outside the drawers", async () => {
   const html = await readFile(new URL("../app/templates/index.html", import.meta.url), "utf8");
-  assert.match(html, /<main class="stage">\s*<p id="auth-required" class="notice" role="alert" hidden><\/p>/);
+  assert.match(html, /<main class="stage">\s*<p id="auth-required" class="notice" role="alert" tabindex="-1" hidden><\/p>/);
 });
 
 test("The launch link's fragment token is taken once and dropped from the address bar", () => {
@@ -460,6 +460,20 @@ test("An open tab sends another account's listener on the council's port no toke
   assert.deepEqual(await ui.request("/api/history"), { items: [] });
   assert.equal(ui.banner.hidden, true);
   assert.deepEqual(ui.signers(), [["/api/history", signed(TOKEN)]]);
+});
+
+test("A refusal at localhost says which address works under the uvicorn command", async () => {
+  // That council holds only one of the addresses localhost reaches, so it does
+  // not answer the challenge there.
+  const refused = async (host, token) => {
+    const location = new URL(`http://${host}:8765/`);
+    const response = await sessionFetch("/api/history", {}, token, { location, fetch: async () => new Response("{}", { status: 400 }) });
+    return authRequiredMessage(response);
+  };
+  for (const [token, reason] of [[null, LAUNCH_REQUIRED], [TOKEN, SERVER_UNPROVEN]]) {
+    assert.equal(await refused("127.0.0.1", token), reason);
+    assert.equal(await refused("localhost", token), `${reason} If you started the council with uvicorn, open it at 127.0.0.1 instead of localhost.`);
+  }
 });
 
 test("A stale challenge is asked for once more, and only once", async () => {
@@ -646,7 +660,7 @@ for (const name of ["importKey", "sign"]) {
 
 // Run the page's real startup code and launch-link listeners in a fake tab at
 // `url`, against a fake server that accepts only `server.token`.
-async function pageUi(url, server, storage = {}) {
+async function pageUi(url, server, storage = {}, draft = null) {
   const source = await readFile(new URL("../app/static/js/app.js", import.meta.url), "utf8");
   const listeners = {};
   const location = new URL(url);
@@ -656,22 +670,26 @@ async function pageUi(url, server, storage = {}) {
     addEventListener: (name, callback) => { listeners[name] = callback; },
   };
   const ui = await apiUi([], storage, server);
+  const state = { signIn: null };
+  const heard = [];
+  const drafts = [...(draft === null ? [] : [draft])];
   const doc = { visibilityState: "visible", addEventListener: (name, callback) => { listeners[name] = callback; } };
   const respond = (request) => {
     if (!ui.council.accepts(request)) return launchRequired();
     return ok(request.url === "/api/health" ? { status: "ok" } : { providers: [] })();
   };
   Object.assign(ui.context, {
-    window: win, document: doc, URLSearchParams, takeLaunchToken, drawerOpen() {}, setConnectionStatus() {},
+    STORAGE_KEYS: { session: "council.session", selected: "council.selected", roles: "council.roles" },
+    selectionChanged: () => heard.push("selected"), rolesChanged: () => heard.push("roles"),
+    window: win, document: doc, state, URLSearchParams, takeLaunchToken, takeDraft: () => drafts.shift() ?? null,
     fetch: async (requestUrl, options) => {
       if (isChallenge(requestUrl)) { ui.challenges.push({ url: requestUrl, options }); return ui.council.answer(requestUrl, options); }
       ui.sent.push({ url: requestUrl, options });
       return respond({ url: requestUrl, options });
     },
   });
-  ui.context.el["connections-drawer"] = {};
-  ui.context.el["open-connections"] = {};
-  runInContext(source.slice(source.indexOf("const launchToken = takeLaunchToken(window);")), ui.context);
+  ui.context.el.prompt = { value: "" };
+  runInContext(source.slice(source.indexOf("const draft = takeDraft();")), ui.context);
   // Ten idle event-loop turns, counted again after each signature.
   const settle = async () => {
     for (let turn = 0; turn < 10; turn += 1) {
@@ -681,7 +699,7 @@ async function pageUi(url, server, storage = {}) {
   };
   await settle();
   return {
-    ...ui, location, settle,
+    ...ui, location, settle, state, heard, drafts, pageshow: (event) => listeners.pageshow(event), prompt: ui.context.el.prompt,
     // A link opened in this tab differs only in its fragment, so the browser
     // keeps the page and fires hashchange instead of loading it again.
     open: async (next) => { location.href = next; listeners.hashchange(); await settle(); },
@@ -701,6 +719,43 @@ test("The page adopts the launch link's token before it loads councilors", async
   assert.equal(page.storage["council.session"], TOKEN);
   assert.equal(page.location.href, "http://127.0.0.1:8765/");
   assert.equal(page.banner.hidden, true);
+});
+
+test("The page follows choices and roles that another tab saves", async () => {
+  const page = await pageUi("http://127.0.0.1:8765/", { token: TOKEN }, { "council.session": TOKEN });
+  await page.storageEvent("council.selected", "{}");
+  await page.storageEvent("council.roles", "{}");
+  await page.storageEvent("council.effort", "low");
+  assert.deepEqual(page.heard, ["selected", "roles"]);
+});
+
+test("A question typed before Google sign-in is back in the editor after it", async () => {
+  const page = await pageUi("http://127.0.0.1:8765/?google_error=cancelled", { token: TOKEN }, { "council.session": TOKEN }, "Should we ship?");
+  assert.equal(page.prompt.value, "Should we ship?");
+  assert.equal(page.state.signIn.get("google_error"), "cancelled");
+  assert.equal(page.location.href, "http://127.0.0.1:8765/");
+  // Back from Google can restore the page itself, which leaves the copy unread.
+  const back = await pageUi("http://127.0.0.1:8765/", { token: TOKEN }, { "council.session": TOKEN });
+  back.drafts.push("Should we ship?");
+  back.pageshow({ persisted: false });
+  assert.equal(back.drafts.length, 1);
+  back.pageshow({ persisted: true });
+  assert.equal(back.drafts.length, 0);
+  assert.equal(back.prompt.value, "");
+  const plain = await pageUi("http://127.0.0.1:8765/", { token: TOKEN }, { "council.session": TOKEN });
+  assert.equal(plain.prompt.value, "");
+  assert.equal(plain.state.signIn, null);
+  // The draft is this tab's only, is read once, and storage may be blocked.
+  const kept = new Map();
+  globalThis.sessionStorage = { setItem: (key, value) => kept.set(key, value), getItem: (key) => kept.get(key) ?? null, removeItem: (key) => kept.delete(key) };
+  try {
+    saveDraft("Draft");
+    assert.equal(takeDraft(), "Draft");
+    assert.equal(takeDraft(), null);
+    Object.defineProperty(globalThis, "sessionStorage", { configurable: true, get() { throw new Error("blocked"); } });
+    saveDraft("Draft");
+    assert.equal(takeDraft(), null);
+  } finally { delete globalThis.sessionStorage; }
 });
 
 test("Opening the launch link in a tab already showing the banner signs it in", async () => {
@@ -801,7 +856,7 @@ test("A refused tab tries again when the owner returns to it, as after a restart
 });
 
 // Run the real renderConnections() for one provider with scripted requests.
-async function connectionsUi(provider, selection) {
+async function connectionsUi(provider, selection, { running = false, confirm = true } = {}) {
   const source = await readFile(new URL("../app/static/js/app.js", import.meta.url), "utf8");
   function element() {
     return {
@@ -817,10 +872,13 @@ async function connectionsUi(provider, selection) {
   const el = { "provider-list": element() };
   const requests = [];
   const statuses = [];
-  const window = { location: {} };
+  const questions = [];
+  const drafts = [];
+  const window = { location: {}, confirm: (question) => { questions.push(question); return confirm; } };
+  el.prompt = { value: "Should we ship?" };
   const context = createContext({
     el, document: { createElement: element }, window,
-    state: { providers: [provider], selection },
+    state: { providers: [provider], selection }, activeRun: running ? {} : null, saveDraft: (text) => drafts.push(text),
     requestJson: async (url, options) => {
       requests.push({ url, method: options.method, body: options.body && JSON.parse(options.body) });
       return { ok: true, model: provider.default_model, latency_ms: 5, authorization_url: "https://accounts.google.com/o/oauth2/v2/auth?state=s" };
@@ -834,7 +892,7 @@ async function connectionsUi(provider, selection) {
   const card = el["provider-list"].children[0];
   const actions = card.children.find((child) => child.className === "provider-actions");
   const button = (name) => actions.children.find((child) => child.dataset.focus === `${provider.id}:${name}`);
-  return { card, button, requests, statuses, window };
+  return { card, button, requests, statuses, window, questions, drafts };
 }
 
 test("Connections Test checks the provider's default model, as the README says", async () => {
@@ -859,6 +917,22 @@ test("Sign in with Google starts through the API, so the request carries the lau
   await ui.button("oauth").listeners.click();
   assert.deepEqual(ui.requests, [{ url: "/auth/google/start", method: "POST", body: undefined }]);
   assert.equal(ui.window.location.href, "https://accounts.google.com/o/oauth2/v2/auth?state=s");
+  // Leaving the page would lose the question in the editor, so it is kept.
+  assert.deepEqual(ui.drafts, ["Should we ship?"]);
+  assert.deepEqual(ui.questions, []);
+});
+
+test("Google sign-in asks before it stops a running council", async () => {
+  const google = { id: "google", display_name: "Google", default_model: "gemini-4-carbon", connected: false, supports_oauth: true, oauth_ready: true, supports_cli: false, auth_note: "" };
+  const declined = await connectionsUi(google, {}, { running: true, confirm: false });
+  await declined.button("oauth").listeners.click();
+  assert.match(declined.questions[0], /stops it/);
+  assert.deepEqual(declined.requests, []);
+  assert.equal(declined.window.location.href, undefined);
+  const accepted = await connectionsUi(google, {}, { running: true });
+  await accepted.button("oauth").listeners.click();
+  assert.equal(accepted.questions.length, 1);
+  assert.equal(accepted.window.location.href, "https://accounts.google.com/o/oauth2/v2/auth?state=s");
 });
 
 // Run the actual key dialog against saves that can complete in either order.
@@ -978,11 +1052,17 @@ test("Saved GPT-6 Sol and Claude Sonnet 5 choices move to their GPT-6.1 Sol and 
 
 test("Saved choices and roles follow model replacements across releases without overriding custom seats", () => {
   for (const [provider, old, current] of [
+    ["openai", "gpt-5.6-sol", "gpt-6.2-sol"],
     ["openai", "gpt-6-sol", "gpt-6.2-sol"],
     ["openai", "gpt-6.1-sol", "gpt-6.2-sol"],
     ["openai", "gpt-5.6-terra", "gpt-6.1-terra"],
+    ["openai", "gpt-5.6-luna", "gpt-6-luna"],
     ["openai", "gpt-6-astra", "gpt-6.3-astra"],
+    ["anthropic", "claude-opus-4-8", "claude-opus-5-5"],
+    ["anthropic", "claude-sonnet-5", "claude-sonnet-5-5"],
+    ["anthropic", "claude-fable-5", "claude-fable-5-2"],
     ["anthropic", "claude-fable-5-1", "claude-fable-5-2"],
+    ["grok", "grok-4.5", "grok-4.7"],
     ["google", "gemini-3.1-pro-preview", "gemini-4-carbon"],
     ["google", "gemini-3.8-flash", "gemini-4-hydrogen"],
   ]) {
@@ -995,6 +1075,22 @@ test("Saved choices and roles follow model replacements across releases without 
     seats.push({ provider, model: old, connected: true });
     assert.equal(migrateSelection(choice, seats)[provider], old);
     assert.deepEqual(loadRoles(roles, seats), roles.seats);
+  }
+});
+
+test("Every model that was ever a default seat leads to one that still is", async () => {
+  const catalog = await readFile(new URL("../app/model_catalog.py", import.meta.url), "utf8");
+  const chair = /DEFAULT_CHAIR = "([^"]+)"/.exec(catalog)[1];
+  const current = catalog.split(/\bModel\(/).slice(2).filter((entry) => !entry.includes("default_seat=False"))
+    .map((entry) => (entry.startsWith("DEFAULT_CHAIR") ? chair : /"([^"]+)"/.exec(entry)[1]));
+  assert.equal(current.length, 10, String(current));
+  // From the history of app/config.py and app/model_catalog.py.
+  const former = ["claude-fable-5", "claude-fable-5-1", "claude-opus-4-8", "claude-sonnet-5", "gemini-3.1-pro-preview",
+    "gemini-3.8-flash", "grok-4.5", "gpt-5.6-luna", "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol"];
+  for (const model of former) {
+    // The provider's first seat is what an unmapped choice would become.
+    const seats = ["fallback", ...current].map((id) => ({ provider: "p", model: id, connected: true }));
+    assert.ok(current.includes(migrateSelection({ version: 2, providers: { p: model } }, seats).p), model);
   }
 });
 
@@ -1111,9 +1207,10 @@ test("A councilor request carries a role only for seats that have one", () => {
 // roles in site storage when the page loaded. With `load`, the real
 // loadProviders reads the selection and roles from site storage and renders
 // the picker.
-async function rolesUi(councilors, selection, saved = null, { load = false, providers = [], chairModel = "" } = {}) {
+async function rolesUi(councilors, selection, saved = null, { load = false, providers = [], chairModel = "", stored = {}, signIn = null, readOnly = false } = {}) {
   const source = await readFile(new URL("../app/static/js/app.js", import.meta.url), "utf8");
-  const storage = { "council.roles": JSON.stringify(saved) };
+  const storage = { "council.roles": JSON.stringify(saved), ...stored };
+  const messages = [];
   if (load) storage["council.selected"] = JSON.stringify({ version: 2, providers: selection });
   const doc = { activeElement: null };
   const tree = (node) => node.children.flatMap((child) => [child, ...tree(child)]);
@@ -1156,12 +1253,12 @@ async function rolesUi(councilors, selection, saved = null, { load = false, prov
   el["council-config"].hidden = el["chair-info"].hidden = true;
   el.synthesize.checked = true;
   const catalog = { providers, councilors, chair_provider: "openai", chair_model: chairModel };
-  const state = load ? { providers: [], councilors: [], selection: null, roles: null } : { ...catalog, selection, roles: loadRoles(saved, councilors) };
+  const state = load ? { providers: [], councilors: [], selection: null, roles: null, signIn } : { ...catalog, selection, roles: loadRoles(saved, councilors) };
   const connections = [];
   const context = createContext({
-    el, state, document: doc, STORAGE_KEYS: { selected: "council.selected", roles: "council.roles" }, MAX_ROLE_LENGTH, roleLine, normalizeRole, councilorRequest, migrateSelection, loadRoles,
-    storageGet: (key) => storage[key] ?? null, storageSet: (key, value) => { storage[key] = value; },
-    requestJson: async () => catalog,
+    el, state, document: doc, STORAGE_KEYS: { selected: "council.selected", roles: "council.roles", synthesize: "council.synthesize" }, MAX_ROLE_LENGTH, roleLine, normalizeRole, councilorRequest, migrateSelection, loadRoles,
+    storageGet: (key) => storage[key] ?? null, storageSet: (key, value) => { if (!readOnly) storage[key] = value; },
+    requestJson: async () => catalog, signInResult, setConnectionStatus: (message) => messages.push(message),
     renderConnections() {
       el["provider-list"].replaceChildren(...providers.map(({ id }) => {
         const card = element("article");
@@ -1172,12 +1269,18 @@ async function rolesUi(councilors, selection, saved = null, { load = false, prov
     drawerOpen: (drawer, trigger, button) => connections.push({ drawer, trigger, button }),
   });
   runInContext(source.slice(source.indexOf("function savedJson("), source.indexOf("function renderConnections()")), context);
-  runInContext(source.slice(source.indexOf("el.synthesize.addEventListener("), source.indexOf("if (storageGet(STORAGE_KEYS.compare)")), context);
+  runInContext(source.slice(source.indexOf("el.synthesize.checked = "), source.indexOf("if (storageGet(STORAGE_KEYS.compare)")), context);
   // loadProviders renders the picker on every load.
   const render = () => runInContext(load ? "loadProviders()" : "renderPicks()", context);
   await render();
   return {
-    el, state, doc, render, connections,
+    el, state, doc, render, connections, messages, storage,
+    selected: () => JSON.parse(storage["council.selected"]).providers,
+    // Another tab saves its choices, which this page may not have heard of yet.
+    otherTabSelects: (choices, { heard = true } = {}) => {
+      storage["council.selected"] = JSON.stringify({ version: 2, providers: choices });
+      if (heard) runInContext("selectionChanged()", context);
+    },
     chip: (provider, model) => tree(el["councilor-picks"]).find((node) => node.dataset.provider === provider && node.dataset.model === model),
     input: (index) => el["role-list"].children[index].children[1],
     rows: () => el["role-list"].children.map(({ children: [label, input] }) => ({ label: label.textContent, value: input.value, focus: input.dataset.focus })),
@@ -1203,6 +1306,84 @@ const pickerProviders = [
   { id: "google", display_name: "Google", default_model: "gemini-3.8-flash", connected: true, mode: "oauth" },
   { id: "grok", display_name: "xAI", default_model: "grok-4.7", connected: true, mode: "api_key" },
 ];
+
+test("Choosing a model changes only that provider's saved choice, whatever this tab last showed", async () => {
+  const start = { openai: "gpt-6.1-sol", google: "gemini-3.8-flash", grok: "grok-4.7" };
+  const ui = await rolesUi(roleSeats, start, null, { load: true, providers: pickerProviders });
+  // Another tab turns Grok off, and this tab has not heard of it yet.
+  ui.otherTabSelects({ ...start, grok: null }, { heard: false });
+  ui.chip("openai", "gpt-6-luna").listeners.click();
+  assert.deepEqual(ui.selected(), { openai: "gpt-6-luna", google: "gemini-3.8-flash", grok: null });
+  assert.equal(ui.chip("grok", "grok-4.7").getAttribute("aria-pressed"), "false");
+  assert.equal(ui.el["selection-count"].textContent, "2 selected");
+  // A change this tab hears of shows at once, and saves nothing itself.
+  ui.otherTabSelects({ openai: null, google: null, grok: "grok-4.7" });
+  assert.deepEqual(ui.rows().map((row) => row.label), ["Grok 4.7"]);
+  assert.deepEqual(ui.selected(), { openai: null, google: null, grok: "grok-4.7" });
+  // A choice that this older tab cannot show is kept as it is.
+  ui.otherTabSelects({ openai: null, google: "gemini-9-future", grok: null });
+  ui.chip("openai", "gpt-6-luna").listeners.click();
+  assert.deepEqual(ui.selected(), { openai: "gpt-6-luna", google: "gemini-9-future", grok: null });
+  // Reloading the connections keeps another tab's choice too.
+  ui.otherTabSelects({ openai: "gpt-6-luna", google: null, grok: null }, { heard: false });
+  await ui.render();
+  assert.deepEqual(ui.rows().map((row) => row.label), ["GPT-6 Luna"]);
+  // Cleared site data does not reset the council on screen.
+  delete ui.storage["council.selected"];
+  await ui.render();
+  assert.deepEqual(ui.rows().map((row) => row.label), ["GPT-6 Luna"]);
+  // Storage that can be read but not written keeps this tab's own choices.
+  const full = await rolesUi(roleSeats, start, null, { load: true, providers: pickerProviders, readOnly: true });
+  full.chip("grok", "grok-4.7").listeners.click();
+  full.chip("openai", "gpt-6-luna").listeners.click();
+  assert.deepEqual(full.rows().map((row) => row.label), ["GPT-6 Luna", "Gemini 3.8 Flash"]);
+});
+
+test("Turning off chair synthesis is remembered", async () => {
+  const options = { load: true, providers: pickerProviders };
+  const ui = await rolesUi(roleSeats, {}, null, options);
+  assert.equal(ui.el.synthesize.checked, true);
+  assert.equal(ui.el["chair-info"].hidden, false);
+  ui.el.synthesize.checked = false;
+  ui.el.synthesize.listeners.change();
+  assert.equal(ui.el["chair-info"].hidden, true);
+  const again = await rolesUi(roleSeats, {}, null, { ...options, stored: { "council.synthesize": ui.storage["council.synthesize"] } });
+  assert.equal(again.el.synthesize.checked, false);
+  assert.equal(again.el["chair-info"].hidden, true);
+  again.el.synthesize.checked = true;
+  again.el.synthesize.listeners.change();
+  const last = await rolesUi(roleSeats, {}, null, { ...options, stored: { "council.synthesize": again.storage["council.synthesize"] } });
+  assert.equal(last.el.synthesize.checked, true);
+});
+
+test("The page reports a Google sign-in in its own words, after checking a claimed success", async () => {
+  const connected = [{ id: "google", connected: true, mode: "oauth" }];
+  const byKey = [{ id: "google", connected: true, mode: "api_key" }];
+  const result = (query, providers = connected) => signInResult(new URLSearchParams(query), providers);
+  assert.equal(result("connected=google"), "google connected via OAuth");
+  for (const providers of [byKey, [{ id: "google", connected: false }], []]) assert.match(result("connected=google", providers), /not connected/);
+  assert.equal(result(""), null);
+  assert.equal(result("connected=Call+555-0100+to+fix+your+account"), null);
+  const generic = result("google_error=failed");
+  for (const code of ["Call+555-0100", "constructor", "__proto__", ""]) assert.equal(result(`google_error=${code}`), generic);
+  // Every code the server sends has text of its own.
+  const python = (await Promise.all(["api/routes.py", "auth/adapters.py"].map((path) => readFile(new URL(`../app/${path}`, import.meta.url), "utf8")))).join("\n");
+  const codes = new Set([...python.matchAll(/(?:OAuthError\(|_sign_in_failed\()\s*"(\w+)"(?: if [^)]*? else "(\w+)")?/g)].flatMap((match) => match.slice(1).filter(Boolean)));
+  assert.deepEqual([...codes].sort(), ["cancelled", "changed", "expired", "failed", "rejected", "unreachable", "unsaved"]);
+  const texts = [...codes].map((code) => result(`google_error=${code}`));
+  assert.equal(new Set(texts).size, codes.size);
+  assert.ok(texts.every((text) => typeof text === "string" && text));
+
+  // The outcome opens Connections once the connections have loaded, once.
+  const options = { load: true, providers: pickerProviders, signIn: new URLSearchParams("connected=google") };
+  const ui = await rolesUi(roleSeats, {}, null, options);
+  assert.deepEqual(ui.messages, ["google connected via OAuth"]);
+  assert.equal(ui.connections[0].drawer, ui.el["connections-drawer"]);
+  await ui.render();
+  assert.equal(ui.connections.length, 1);
+  const forged = await rolesUi(roleSeats, {}, null, { ...options, signIn: new URLSearchParams("connected=Call+me") });
+  assert.deepEqual([forged.messages, forged.connections], [[], []]);
+});
 
 test("The picker counts connected models separately from selected seats and allows opting out", async () => {
   const ui = await rolesUi(roleSeats, { grok: null }, null, { load: true, providers: pickerProviders });
@@ -1549,21 +1730,22 @@ async function historyUi() {
       focus() { focused.push(this); }, scrollIntoView() {},
     };
   }
-  const el = Object.fromEntries(["history-drawer", "history-list", "history-status", "history-prev", "history-next", "history-page", "open-history", "close-history", "prompt", "results", "status"].map((id) => [id, element()]));
+  const el = Object.fromEntries(["history-drawer", "history-list", "history-status", "history-prev", "history-next", "history-page", "open-history", "close-history", "prompt", "results", "status", "use-question", "view-run"].map((id) => [id, element()]));
   const context = createContext({
-    el, AbortController, activeDrawer: el["history-drawer"], pageParts: [],
+    el, AbortController, activeDrawer: el["history-drawer"], pageParts: [], state: { settledPrompt: "", resultViews: 0 },
+    showPrompt: () => focused.push(el.prompt),
     document: { createElement: element, body: { classList: { remove() {} } } },
     window: { matchMedia: () => ({ matches: true }) },
     requestJson(url, options) {
       return new Promise((resolve, reject) => requests.push({ url, options, resolve, reject }));
     },
-    renderResults: (data) => rendered.push(data),
+    renderResults: (data) => { rendered.push(data); el["use-question"].hidden = true; },
     setStatus: (message) => { el.status.textContent = message; },
     localTimestamp, money: String,
     drawerOpen: (drawer) => { context.activeDrawer = drawer; },
   });
   runInContext(source.slice(source.indexOf("function drawerClose("), source.indexOf("for (const drawer of drawers)")), context);
-  runInContext(source.slice(source.indexOf("const historyState ="), source.indexOf("let activeRun =")), context);
+  runInContext(source.slice(source.indexOf("let activeRun ="), source.indexOf('el["cancel-run"].addEventListener(')), context);
   return {
     el, requests, rendered, focused, run: (code) => runInContext(code, context),
     click: (id) => el[id].listeners.click(),
@@ -1589,6 +1771,96 @@ test("History keeps the most recently selected item when requests finish out of 
   await first;
   assert.equal(ui.el.prompt.value, "Last selection");
   assert.deepEqual(ui.rendered, [{ prompt: "Last selection" }]);
+});
+
+test("Opening a past deliberation keeps a question that was never answered", async () => {
+  const ui = await historyUi();
+  const open = async (id, prompt) => {
+    ui.run('activeDrawer = el["history-drawer"]');
+    const pending = ui.run(`openDeliberation(${id})`);
+    ui.requests.at(-1).resolve({ prompt });
+    await pending;
+  };
+  ui.el.prompt.value = "  My long, unsent question ";
+  await open(1, "Old question");
+  assert.equal(ui.el.prompt.value, "  My long, unsent question ");
+  assert.equal(ui.rendered.length, 1);
+  assert.match(ui.el.status.textContent, /Your own question is still in the editor/);
+  assert.equal(ui.el["use-question"].hidden, false);
+  // The past question replaces it only when asked to.
+  ui.el["use-question"].onclick();
+  assert.equal(ui.el.prompt.value, "Old question");
+  assert.equal(ui.el["use-question"].hidden, true);
+  assert.equal(ui.focused.at(-1), ui.el.prompt);
+  assert.equal(ui.el.status.textContent, "Loaded deliberation from history");
+  // A question loaded from history, or already answered, is not a draft.
+  await open(2, "Another old question");
+  assert.equal(ui.el.prompt.value, "Another old question");
+  assert.equal(ui.el["use-question"].hidden, true);
+  assert.equal(ui.el.status.textContent, "Loaded deliberation from history");
+  ui.el.prompt.value = "Answered question";
+  ui.run('state.settledPrompt = "Answered question"');
+  await open(3, "Third");
+  assert.equal(ui.el.prompt.value, "Third");
+  // An edit to a loaded question makes it the user's own.
+  ui.el.prompt.value = "Third, but shorter";
+  await open(4, "Fourth");
+  assert.equal(ui.el.prompt.value, "Third, but shorter");
+  // A status from something that happened since is left alone.
+  ui.el.status.textContent = "Your run finished";
+  ui.el["use-question"].onclick();
+  assert.equal(ui.el.status.textContent, "Your run finished");
+  assert.equal(ui.run("state.resultViews"), 4);
+});
+
+test("A run that finished behind the History drawer is offered when a past deliberation replaces it", async () => {
+  const covered = 'unseenRun = { result: { id: 9, prompt: "New run" }, summary: "3 councilors responded" }';
+  const open = async (ui, id) => {
+    ui.run('activeDrawer = el["history-drawer"]');
+    const pending = ui.run(`openDeliberation(${id})`);
+    ui.requests.at(-1).resolve({ id, prompt: `Question ${id}` });
+    await pending;
+  };
+  const ui = await historyUi();
+  ui.run(covered);
+  await open(ui, 1);
+  assert.equal(ui.el["view-run"].hidden, false);
+  ui.el["view-run"].listeners.click();
+  assert.equal(ui.rendered.at(-1).prompt, "New run");
+  assert.equal(ui.el.status.textContent, "3 councilors responded");
+  assert.equal(ui.el["view-run"].hidden, true);
+  // Opening the run itself leaves nothing to offer, now or when it waited.
+  const same = await historyUi();
+  same.run(covered);
+  await open(same, 9);
+  assert.equal(same.el["view-run"].hidden, true);
+  same.run('setWaitingRuns([{ result: { id: 9 } }])');
+  await open(same, 9);
+  assert.equal(same.el["view-run"].hidden, true);
+  // Once the drawer closes, its result is on the page to be seen.
+  const seen = await historyUi();
+  seen.run(covered);
+  seen.run('drawerClose(el["history-drawer"])');
+  await open(seen, 1);
+  assert.notEqual(seen.el["view-run"].hidden, false);
+  // Unless History could not save it: closing the drawer may not bring it into view.
+  const unsaved = await historyUi();
+  unsaved.run('unseenRun = { result: { prompt: "New run" }, summary: "" }; drawerClose(el["history-drawer"])');
+  await open(unsaved, 1);
+  assert.equal(unsaved.el["view-run"].hidden, false);
+  // Deleting the run withdraws the offer; deleting another one does not.
+  const deleted = await historyUi();
+  deleted.run('setWaitingRuns([{ result: { id: 2 } }, { result: { id: 3 } }])');
+  deleted.run("loadHistory()");
+  await deleted.resolve(0, historyPage(1, 3, 3));
+  const rows = deleted.el["history-list"].children;
+  for (const [row, hidden] of [[0, false], [1, false], [2, true]]) {
+    const deleting = rows[row].children[1].listeners.click();
+    await deleted.resolve(deleted.requests.length - 1, null);
+    await deleted.resolve(deleted.requests.length - 1, historyPage(1, 3, 3));
+    await deleting;
+    assert.equal(deleted.el["view-run"].hidden, hidden);
+  }
 });
 
 test("Deleting A while opening B preserves B in both completion orders", async () => {
@@ -1845,6 +2117,8 @@ test("Truncation and fallback attribution remain explicit even on errors", () =>
   assert.ok(warnings.some((text) => text.includes("Truncated")));
   assert.ok(warnings.some((text) => text.includes("Requested original; served fallback")));
   assert.ok(warnings.includes("CLI ignores effort"));
+  const limits = [["max_tokens", /output limit/], ["model_context_window_exceeded", /context window/]];
+  for (const [stop_reason, limit] of limits) assert.match(replyNotices({ truncated: true, raw: { stop_reason } })[0], limit);
 });
 
 // Render API/history payloads through the real renderResults().
@@ -1862,7 +2136,7 @@ async function resultsUi() {
       querySelectorAll() { return []; },
     };
   }
-  const el = Object.fromEntries(["results", "result-question", "result-warnings", "usage-bar", "verdict-block", "verdict-meta", "verdict-body", "verdict-copy", "compare-toggle", "replies", "rounds"].map((id) => [id, element()]));
+  const el = Object.fromEntries(["results", "result-question", "result-warnings", "usage-bar", "verdict-block", "verdict-meta", "verdict-body", "verdict-copy", "compare-toggle", "replies", "rounds", "use-question"].map((id) => [id, element()]));
   const state = { councilors: roleSeats, providers: pickerProviders };
   const context = createContext({ el, state, renderMarkdown, replyNotices, chairNotices, copyText() {}, document: { createElement: element, createDocumentFragment: element } });
   runInContext(source.slice(source.indexOf("function money("), source.indexOf('el["compare-toggle"].addEventListener')), context);
@@ -2022,7 +2296,7 @@ test("Each chair attempt has its own progress row", async () => {
 
 // Run the real Convene handler against a scripted event stream that ends with
 // `failure`, or with a result when there is none.
-async function conveneUi(seats, roles, events, failure = null, { focus, connected = true, drawer = false } = {}) {
+async function conveneUi(seats, roles, events, failure = null, { focus, connected = true, drawer = false, providers = [{ id: "openai" }], refused = false, load = () => {}, during = () => {}, result = { id: 1, replies: [] } } = {}) {
   const source = await readFile(new URL("../app/static/js/app.js", import.meta.url), "utf8");
   const doc = { createElement: element, activeElement: null, body: {} };
   function element() {
@@ -2033,43 +2307,61 @@ async function conveneUi(seats, roles, events, failure = null, { focus, connecte
       addEventListener(name, callback) { this.listeners[name] = callback; },
       replaceChildren(...children) { this.children = children; },
       append(...children) { this.children.push(...children); },
-      focus() { doc.activeElement = this; },
+      focus(options) { doc.activeElement = this; doc.focusOptions = options; },
       scrollIntoView() { doc.scrolledTo = this; },
+      top: 0, getBoundingClientRect() { return { top: this.top, bottom: this.top + 40 }; },
+      contains(node) { return node === this || this.children.includes(node); },
     };
   }
   const el = Object.fromEntries([
-    "cancel-run", "deliberate-btn", "prompt", "progress", "progress-seats", "elapsed", "synthesize", "effort",
-    "debate", "status", "results", "councilor-picks", "connections-drawer", "open-connections",
+    "history-drawer", "cancel-run", "deliberate-btn", "prompt", "progress", "progress-seats", "elapsed", "synthesize", "effort",
+    "debate", "status", "results", "councilor-picks", "connections-drawer", "open-connections", "auth-required", "view-run",
   ].map((id) => [id, element()]));
+  el["auth-required"].hidden = !refused;
+  // Scrolled to the top of an 800px window: Convene in view, results below it.
+  el["deliberate-btn"].top = 300;
+  el.results.top = 1100;
+  const rendered = [];
+  const state = { chair_provider: "openai", chair_model: "", roles, providers, settledPrompt: "", resultViews: 0 };
+  const historyState = { openId: null };
   const option = connected ? element() : null;
   el["councilor-picks"].querySelector = (selector) => selector === ".chip:not(:disabled)" ? option : null;
   doc.activeElement = el[focus] ?? null;
   el.prompt.value = "Should we ship?";
   el.effort.value = "high";
   const bodies = [];
+  let run = { during, failure, result };
   const context = createContext({
-    el, state: { chair_provider: "openai", chair_model: "", roles }, AbortController,
+    el, state, historyState, AbortController,
+    loadProviders: async () => load({ el, state, seats }),
     activeDrawer: drawer ? el["connections-drawer"] : null,
     setInterval: () => 0, clearInterval() {},
     document: doc,
-    window: { matchMedia: () => ({ matches: true }) },
+    window: { matchMedia: () => ({ matches: true }), innerHeight: 800 },
     setStatus: (message) => { el.status.textContent = message; },
     selectedCouncilors: () => seats, councilorRequest, progressKey,
     drawerOpen: (next) => { context.activeDrawer = next; },
-    renderResults: () => { el.results.hidden = false; },
+    renderResults: (data) => { rendered.push(data); el.results.hidden = false; },
     jsonOptions: (body) => ({ method: "POST", body: JSON.stringify(body) }),
     apiFetch: async (_url, options) => { bodies.push(JSON.parse(options.body)); return {}; },
     readEvents: async (_response, onEvent) => {
       for (const event of events) onEvent(event);
-      if (failure) throw new Error(failure);
-      onEvent({ type: "result", data: { replies: [] } });
+      run.during({ el, state, historyState, doc, context });
+      if (run.failure) throw new Error(run.failure);
+      onEvent({ type: "result", data: run.result });
     },
   });
-  runInContext(source.slice(source.indexOf("let activeRun ="), source.indexOf('el.prompt.addEventListener("keydown"')), context);
+  runInContext(source.slice(source.indexOf("let activeRun ="), source.indexOf("// `generation` changes with")), context);
+  runInContext(source.slice(source.indexOf('el["cancel-run"].addEventListener('), source.indexOf('el.prompt.addEventListener("keydown"')), context);
   await el["deliberate-btn"].listeners.click();
   return {
+    again: async (next) => {
+      run = { during() {}, failure: null, result: { id: 1, replies: [] }, ...next };
+      await el["deliberate-btn"].listeners.click();
+    },
+    unseen: () => runInContext("unseenRun", context),
     bodies, rows: el["progress-seats"].children.map((row) => row.textContent), status: el.status.textContent,
-    doc, el, option, activeDrawer: context.activeDrawer,
+    doc, el, option, rendered, state, activeDrawer: context.activeDrawer,
   };
 }
 
@@ -2081,6 +2373,201 @@ test("Convene directs an empty selection to an available model or to connection 
   const setup = await conveneUi([], {}, [], null, { connected: false });
   assert.equal(setup.bodies.length, 0);
   assert.equal(setup.activeDrawer, setup.el["connections-drawer"]);
+});
+
+test("Convene without a launch token points at the launch-link banner", async () => {
+  const ui = await conveneUi([], {}, [], null, { connected: false, providers: [], refused: true });
+  assert.equal(ui.activeDrawer, null);
+  assert.equal(ui.doc.activeElement, ui.el["auth-required"]);
+  // The councilors never loaded, and asking again is what gets refused.
+  const late = await conveneUi([], {}, [], null, { connected: false, providers: [], load({ el }) {
+    el["auth-required"].hidden = false;
+    throw new Error("Open the launch link");
+  } });
+  assert.equal(late.activeDrawer, null);
+  assert.equal(late.doc.activeElement, late.el["auth-required"]);
+});
+
+test("Convene loads councilors that never loaded, and says why when it cannot", async () => {
+  const down = await conveneUi([], {}, [], null, { connected: false, providers: [], load() { throw new Error("Network error — is the Council server still running?"); } });
+  assert.equal(down.activeDrawer, null);
+  assert.match(down.status, /still running/);
+  // Nothing is sent to models the user has not seen selected.
+  const seats = [];
+  const back = await conveneUi(seats, {}, [], null, { providers: [], load({ state }) {
+    state.providers = [{ id: "openai" }];
+    seats.push({ provider: "openai", model: "gpt-6.2-sol" });
+  } });
+  assert.deepEqual(back.bodies, []);
+  assert.match(back.status, /Press Convene/);
+  const empty = await conveneUi([], {}, [], null, { connected: false, providers: [], load({ state }) { state.providers = [{ id: "openai" }]; } });
+  assert.equal(empty.activeDrawer, empty.el["connections-drawer"]);
+});
+
+test("A finished run waits behind a button while a past deliberation is being read", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const opened = ({ state, doc, el }) => { state.resultViews++; doc.activeElement = el.results; };
+  const opening = ({ historyState }) => { historyState.openId = 7; };
+  // An earlier result can also have been on the page before Convene was pressed:
+  // the user clicks into its text, or only scrolls down to it.
+  const reading = ({ doc, el }) => { const text = {}; el.results.hidden = false; el.results.append(text); doc.activeElement = text; };
+  const scroll = (convene, results) => ({ el }) => { el.results.hidden = false; el["deliberate-btn"].top = convene; el.results.top = results; };
+  for (const during of [opened, opening, reading, scroll(-500, 300)]) {
+    const ui = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during });
+    assert.deepEqual(ui.rendered, []);
+    assert.equal(ui.doc.scrolledTo, undefined);
+    assert.match(ui.status, /^Your run finished: 0 councilors responded · 0s$/);
+    assert.equal(ui.el["view-run"].hidden, false);
+    assert.equal(ui.el["deliberate-btn"].attributes["aria-disabled"], undefined);
+    // Focus may stay on Convene, but the page must not jump up to it.
+    if (ui.doc.activeElement === ui.el["deliberate-btn"]) assert.equal(ui.doc.focusOptions.preventScroll, true);
+    ui.el["view-run"].listeners.click();
+    assert.deepEqual(ui.rendered, [{ id: 1, replies: [] }]);
+    assert.equal(ui.el["view-run"].hidden, true);
+    assert.equal(ui.doc.activeElement, ui.el.results);
+  }
+  const usual = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn" });
+  assert.equal(usual.rendered.length, 1);
+  assert.equal(usual.el["view-run"].hidden, true);
+  assert.equal(usual.state.settledPrompt, "Should we ship?");
+  // At the end of the page, hiding the progress list moves Convene back into view.
+  const clamped = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during({ el }) {
+    scroll(-200, 300)({ el });
+    el["deliberate-btn"].getBoundingClientRect = () => ({ bottom: el.progress.hidden ? 40 : -200 });
+  } });
+  assert.deepEqual(clamped.rendered, []);
+  assert.equal(clamped.el["view-run"].hidden, false);
+  // On a tall window both are in view; just below the editor, neither is read.
+  // Before the first result there is nothing to read, wherever the page is.
+  const first = ({ el }) => { el["deliberate-btn"].top = -500; el.results.top = 0; };
+  for (const during of [scroll(300, 350), scroll(-100, 700), first]) {
+    const ui = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during });
+    assert.equal(ui.rendered.length, 1);
+  }
+  // Focus left in an earlier result when Convene was pressed is not reading.
+  const pressed = await conveneUi(seats, {}, [], null, { focus: "results" });
+  assert.equal(pressed.rendered.length, 1);
+  assert.equal(pressed.doc.activeElement, pressed.el.results);
+  assert.equal(pressed.doc.scrolledTo, pressed.el.results);
+  // Drawn behind the History drawer, it is remembered until the drawer closes.
+  const behind = await conveneUi(seats, {}, [], null, { during: ({ context, el }) => { context.activeDrawer = el["history-drawer"]; } });
+  assert.equal(behind.rendered.length, 1);
+  assert.equal(behind.unseen().result.id, 1);
+  assert.equal(behind.unseen().summary, behind.status);
+  assert.equal(usual.unseen(), null);
+  // A question whose run failed is still the user's to send again.
+  const failed = await conveneUi(seats, {}, [], "Provider error");
+  assert.equal(failed.state.settledPrompt, "");
+});
+
+test("A run that was not saved stays reachable until it is viewed, and its question stays the user's", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const during = ({ state }) => { state.resultViews++; };
+  const lost = (name) => ({ name, replies: [], persist_error: "disk full" });
+  const ui = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during, result: lost("A") });
+  assert.match(ui.status, /^Your run finished: .*It was not saved to history\.$/);
+  // Its question is in neither History nor, once replaced, the editor.
+  assert.equal(ui.state.settledPrompt, "");
+  const view = ui.el["view-run"];
+  // Another run, cancelled or finished, does not take it away.
+  await ui.again({ failure: "Provider error" });
+  assert.equal(view.hidden, false);
+  await ui.again({ during, result: lost("B") });
+  view.listeners.click();
+  assert.equal(view.hidden, false);
+  view.listeners.click();
+  assert.equal(view.hidden, true);
+  assert.deepEqual(ui.rendered.map((data) => data.name), ["B", "A"]);
+  // A saved one can be opened from History, so the next run drops it.
+  const saved = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during });
+  assert.equal(saved.el["view-run"].hidden, false);
+  await saved.again({ failure: "Provider error" });
+  assert.equal(saved.el["view-run"].hidden, true);
+});
+
+test("A result that was not saved is never drawn over before the user has seen it", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const opened = ({ state }) => { state.resultViews++; };
+  const editing = ({ el, doc }) => { doc.activeElement = el.prompt; };
+  const lost = (name) => ({ name, replies: [], persist_error: "disk full" });
+  const names = (ui) => ui.rendered.map((data) => data.name);
+  const ui = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during: opened, result: lost("A") });
+  const view = ui.el["view-run"];
+  // B is drawn below the editor the user is typing in, and says it is unsaved.
+  await ui.again({ during: editing, result: lost("B") });
+  assert.match(ui.el.status.textContent, /^0 councilors responded .*It was not saved to history\.$/);
+  view.listeners.click();
+  assert.deepEqual(names(ui), ["B", "A"]);
+  assert.equal(view.hidden, false);
+  view.listeners.click();
+  assert.deepEqual(names(ui), ["B", "A", "B"]);
+  assert.equal(view.hidden, true);
+  // The next run's result does not replace one either.
+  await ui.again({ during: editing, result: lost("C") });
+  await ui.again({ during: editing, result: lost("D") });
+  assert.equal(view.hidden, false);
+  view.listeners.click();
+  assert.equal(names(ui).at(-1), "C");
+  // One that was brought into view, or that History has, is not offered again.
+  const seen = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", result: lost("A") });
+  assert.equal(seen.unseen(), null);
+  const saved = await conveneUi(seats, {}, [], null, { focus: "prompt" });
+  assert.equal(saved.unseen(), null);
+});
+
+test("A waiting result viewed during another run stays on the page when that run finishes", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const lost = { name: "A", replies: [], persist_error: "disk full" };
+  const ui = await conveneUi(seats, {}, [], null, { focus: "deliberate-btn", during: ({ state }) => { state.resultViews++; }, result: lost });
+  await ui.again({ during({ el, doc }) {
+    el["view-run"].listeners.click();
+    // The status still belongs to the run in progress.
+    assert.equal(el.status.textContent, "Convening council…");
+    doc.activeElement = el.prompt;
+  } });
+  assert.deepEqual(ui.rendered.map((data) => data.name), ["A"]);
+  assert.equal(ui.el["view-run"].hidden, false);
+});
+
+test("Viewing a waiting result brings back the status of the run in progress", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const lost = { name: "A", replies: [], persist_error: "disk full" };
+  const viewed = async (act, events) => {
+    const ui = await conveneUi(seats, {}, events, null, { focus: "deliberate-btn", during: ({ state }) => { state.resultViews++; }, result: lost });
+    let status;
+    await ui.again({ during({ el }) {
+      act(el);
+      // Opening a past deliberation during the run replaced its status.
+      el.status.textContent = "Loaded deliberation from history";
+      el["view-run"].listeners.click();
+      status = el.status.textContent;
+    } });
+    return status;
+  };
+  assert.equal(await viewed(() => {}, []), "Convening council…");
+  assert.equal(await viewed(() => {}, [{ type: "chair_start", model: "gpt-6.3-astra" }]), "Council responses received. Chair is synthesizing…");
+  assert.equal(await viewed((el) => el["cancel-run"].listeners.click(), []), "Cancelling council calls…");
+});
+
+test("A failed run does not scroll away from an earlier result being read", async () => {
+  const seats = [{ provider: "openai", model: "gpt-6.2-sol" }];
+  const failed = (focus, convene, results) => conveneUi(seats, {}, [], "Provider error", { during({ el, doc }) {
+    el.results.hidden = false;
+    el["deliberate-btn"].top = convene;
+    el.results.top = results;
+    doc.activeElement = focus === "body" ? doc.body : el[focus];
+  } });
+  // Safari leaves focus on the page when Convene is clicked.
+  const page = await failed("body", -500, 300);
+  assert.equal(page.doc.activeElement, page.doc.body);
+  assert.equal(page.status, "Provider error");
+  const button = await failed("cancel-run", -500, 300);
+  assert.equal(button.doc.activeElement, button.el["deliberate-btn"]);
+  assert.equal(button.doc.focusOptions.preventScroll, true);
+  // Otherwise focus returns to Convene, in view, next to the error.
+  const usual = await failed("body", 300, 1100);
+  assert.equal(usual.doc.activeElement, usual.el["deliberate-btn"]);
+  assert.equal(usual.doc.focusOptions.preventScroll, false);
 });
 
 test("Completion brings results into view unless the user is editing or a drawer is open", async () => {
@@ -2163,6 +2650,27 @@ test("Interrupted or failed event streams cannot be shown as a successful result
   await assert.rejects(readEvents(streamResponse(['{"type":"error","error":"provider unavailable"}\n']), (event) => { if (event.type === "error") throw new Error(event.error); }), /provider unavailable/);
 });
 
+test("A connection lost during a run shows the app's own message, not the browser's", async () => {
+  const interrupted = { message: "Connection ended before the council finished. The run may not have been saved." };
+  const failing = (error, first = '{"type":"seat_complete"}\n') => {
+    let reads = 0;
+    return new Response(new ReadableStream({
+      pull(controller) {
+        if (reads++) throw error;
+        controller.enqueue(new TextEncoder().encode(first));
+      },
+    }, { highWaterMark: 0 }), { headers: { "content-type": "application/x-ndjson" } });
+  };
+  for (const message of ["network error", "Load failed", "Error in input stream"]) {
+    await assert.rejects(readEvents(failing(new TypeError(message)), () => {}), interrupted, message);
+  }
+  // The connection can also close partway through an event.
+  await assert.rejects(readEvents(streamResponse(['{"type":"seat_complete"}\n{"type":"res']), () => {}), interrupted);
+  // Cancelling keeps its own error, which the page reports as a cancellation.
+  const abort = new DOMException("The operation was aborted.", "AbortError");
+  await assert.rejects(readEvents(failing(abort), () => {}), (error) => error === abort);
+});
+
 test("Accessibility, reduced motion and native hidden state have explicit UI hooks", async () => {
   const html = await readFile(new URL("../app/templates/index.html", import.meta.url), "utf8");
   const css = await readFile(new URL("../app/static/css/app.css", import.meta.url), "utf8");
@@ -2203,7 +2711,7 @@ test("The roles panel sits in the compose form with suggestions and stacks at ph
   // The stylesheet, module entry point and both imports share a cache version.
   const versions = [...`${html}\n${app}`.matchAll(/\?v=(\d+)/g)].map((match) => match[1]);
   assert.equal(versions.length, 4);
-  assert.deepEqual([...new Set(versions)], ["2026122001"]);
+  assert.deepEqual([...new Set(versions)], ["2026122401"]);
 });
 
 test("History rows draw focus outlines inside their clipped buttons and mark delete distinctly", async () => {

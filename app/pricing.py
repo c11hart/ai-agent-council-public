@@ -36,10 +36,10 @@ _DEFAULT_PRICING: dict[str, tuple[float, float]] = {
 # First input token count at which the higher rates apply to the whole request.
 _LONG_CONTEXT: dict[str, tuple[int, tuple[float, float]]] = {
     "claude-haiku-5-5": (100_001, (0.50, 2.50)),
-    "gpt-6.3-astra": (272_001, (16.0, 80.0)),
-    "gpt-6.2-sol": (272_001, (4.0, 20.0)),
-    "gpt-6.1-terra": (272_001, (2.0, 10.0)),
-    "gpt-6-luna": (272_001, (0.20, 1.0)),
+    "gpt-6.3-astra": (272_001, (16.0, 60.0)),
+    "gpt-6.2-sol": (272_001, (4.0, 15.0)),
+    "gpt-6.1-terra": (272_001, (2.0, 7.50)),
+    "gpt-6-luna": (272_001, (0.20, 0.75)),
     "grok-4.7": (200_000, (4.0, 12.0)),
 }
 

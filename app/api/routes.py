@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import subprocess
 import unicodedata
 from typing import Annotated, Any, Literal
@@ -18,6 +19,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from app import db
 from app.auth import AuthMode, ProviderCredential, launch
+from app.auth.adapters import OAuthError
 from app.auth.vault import VaultError
 from app.config import get_settings
 from app.council import CouncilOrchestrator
@@ -34,6 +36,8 @@ CLI_SETTING_BY_PROVIDER = {
     "openai": "codex_cli",
     "google": "antigravity_cli",
 }
+
+_log = logging.getLogger("uvicorn.error")
 
 router = APIRouter()
 
@@ -282,8 +286,6 @@ async def connect_api_key(request: Request, body: ConnectApiKeyBody) -> dict[str
     auth = _auth(request)
     if body.provider not in auth:
         raise HTTPException(status_code=404, detail="Unknown provider")
-    if not body.api_key:
-        raise HTTPException(status_code=422, detail="API key cannot be blank")
     adapter = auth[body.provider]
     try:
         cred = adapter.from_api_key(body.api_key, label=body.label)
@@ -384,27 +386,37 @@ async def google_oauth_start(request: Request) -> dict[str, str]:
     return {"authorization_url": started["authorization_url"]}
 
 
+def _sign_in_failed(code: str) -> RedirectResponse:
+    # Google sends the browser here, so a bare error would replace the page.
+    # The page has its own text for each code (GOOGLE_ERRORS in ui-utils.js).
+    return RedirectResponse(f"/?google_error={code}")
+
+
 @router.get("/auth/google/callback")
 async def google_oauth_callback(
     request: Request,
     code: str | None = None,
     state: str | None = None,
     error: str | None = None,
-    error_description: str | None = None,
-):
+) -> RedirectResponse:
     if error:
-        raise HTTPException(
-            status_code=400,
-            detail=error_description or f"Google OAuth failed: {error}",
-        )
+        return _sign_in_failed("cancelled" if error == "access_denied" else "failed")
     if not code or not state:
-        raise HTTPException(status_code=400, detail="Missing OAuth code/state")
+        return _sign_in_failed("failed")
     adapter = _auth(request)["google"]
     try:
         cred = await adapter.finish_oauth(code, state)
-    except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-    _vault(request).save(cred)
+    except OAuthError as exc:
+        _log.warning("Google sign-in failed: %s", exc)
+        return _sign_in_failed(exc.code)
+    except Exception:  # noqa: BLE001 -- the browser must land on the page
+        _log.exception("Google sign-in failed")
+        return _sign_in_failed("failed")
+    try:
+        _vault(request).save(cred)
+    except (VaultError, OSError) as exc:
+        _log.error("The Google connection could not be saved: %s", exc)
+        return _sign_in_failed("unsaved")
     adapter.invalidate_oauth()
     return RedirectResponse("/?connected=google")
 

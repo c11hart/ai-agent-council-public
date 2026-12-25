@@ -19,6 +19,7 @@ from app.providers import (
     ProviderReply,
     call_budget,
     call_usage,
+    redact,
 )
 from app.providers.registry import build_providers
 from app.serialization import safe_json
@@ -171,13 +172,28 @@ def _apply_cost(reply: ProviderReply) -> None:
         # means "unknown", not "free" — pricing it would show a false $0.00.
         reply.cost_usd = None
         return
-    served = reply.raw.get("served_model") or reply.model
-    reply.cost_usd = pricing.estimate_cost(
-        served,
-        reply.input_tokens,
-        reply.output_tokens,
-        fallback_model=reply.raw.get("requested_model"),
-    )
+    attempts = reply.raw.get("billed_attempts") or [
+        {
+            "model": reply.raw.get("served_model") or reply.model,
+            "input_tokens": reply.input_tokens,
+            "output_tokens": reply.output_tokens,
+        }
+    ]
+    # Each model that ran bills at its own rate and long-context tier.
+    costs = [
+        pricing.estimate_cost(
+            attempt["model"],
+            attempt["input_tokens"],
+            attempt["output_tokens"],
+            fallback_model=reply.raw.get("requested_model"),
+        )
+        for attempt in attempts
+    ]
+    if None in costs:
+        reply.cost_usd = None
+        return
+    total = sum(costs)
+    reply.cost_usd = round(total, 6) if math.isfinite(total) else None
 
 
 def _usage_totals(
@@ -252,7 +268,7 @@ class CouncilOrchestrator:
                 raw={"requested_model": requested_model},
             )
         snapshot = deepcopy(cred)
-        observed: dict[str, int | str] = {}
+        observed: dict[str, Any] = {}
         usage_token = call_usage.set(observed)
         budget = CallBudget()
         budget_token = call_budget.set(budget)
@@ -279,6 +295,7 @@ class CouncilOrchestrator:
                     messages, credential=cred, model=model, effort=effort
                 )
         except Exception as exc:  # noqa: BLE001 -- defensive provider boundary
+            details = observed.get("details", {})
             # A deadline reached while a retry waited out a rate limit or
             # overload cut off no request: report that error, not a timeout.
             waited = budget.waiting_on if isinstance(exc, TimeoutError) else None
@@ -287,7 +304,7 @@ class CouncilOrchestrator:
                 model=str(observed.get("model") or requested_model),
                 content="",
                 latency_ms=int((loop.time() - started) * 1000),
-                error=str(exc if waited is None else waited)
+                error=redact(str(exc if waited is None else waited), cred)
                 or "The provider exceeded the request time budget.",
                 billing="subscription" if cred.mode == AuthMode.SESSION else "api",
                 input_tokens=int(observed.get("input_tokens", 0)),
@@ -295,8 +312,12 @@ class CouncilOrchestrator:
                 # A timed-out stream can have partial token counts without its
                 # final billable usage. Keep the counts and flag the remainder.
                 raw={
-                    "usage_unknown": waited is None
-                    and (isinstance(exc, TimeoutError) or not observed)
+                    **details,
+                    "usage_unknown": bool(details.get("usage_unknown"))
+                    or (
+                        waited is None
+                        and (isinstance(exc, TimeoutError) or not observed)
+                    ),
                 },
             )
         finally:

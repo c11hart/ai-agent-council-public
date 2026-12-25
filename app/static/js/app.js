@@ -1,11 +1,11 @@
-import { renderMarkdown } from "./markdown.js?v=2026122001";
-import { storageGet, storageSet, responseJson, takeLaunchToken, sessionFetch, authRequiredMessage, migrateSelection, MAX_ROLE_LENGTH, roleLine, normalizeRole, loadRoles, councilorRequest, localTimestamp, replyNotices, chairNotices, progressKey, readEvents } from "./ui-utils.js?v=2026122001";
+import { renderMarkdown } from "./markdown.js?v=2026122401";
+import { storageGet, storageSet, responseJson, takeLaunchToken, sessionFetch, authRequiredMessage, migrateSelection, MAX_ROLE_LENGTH, roleLine, normalizeRole, loadRoles, councilorRequest, localTimestamp, replyNotices, chairNotices, progressKey, readEvents, saveDraft, takeDraft, signInResult } from "./ui-utils.js?v=2026122401";
 
-const state = { providers: [], councilors: [], chair_provider: "openai", chair_model: "", selection: null, roles: null };
-const STORAGE_KEYS = { selected: "council.selected", roles: "council.roles", rolesOpen: "council.rolesOpen", effort: "council.effort", debate: "council.debate", compare: "council.compare", session: "council.session" };
+const state = { providers: [], councilors: [], chair_provider: "openai", chair_model: "", selection: null, roles: null, settledPrompt: "", resultViews: 0, signIn: null };
+const STORAGE_KEYS = { selected: "council.selected", roles: "council.roles", rolesOpen: "council.rolesOpen", effort: "council.effort", debate: "council.debate", synthesize: "council.synthesize", compare: "council.compare", session: "council.session" };
 const ids = ["auth-required", "councilor-picks", "roles-panel", "roles-summary", "roles-count", "role-list", "prompt", "synthesize", "effort", "debate", "deliberate-btn", "cancel-run", "status", "progress", "progress-seats", "elapsed", "results", "result-question", "result-warnings", "usage-bar", "verdict-block", "verdict-meta", "verdict-body", "verdict-copy", "compare-toggle", "replies", "rounds", "connections-drawer", "provider-list", "open-connections", "close-connections", "connection-status", "vault-recovery", "vault-error", "reset-connections", "history-drawer", "history-list", "open-history", "close-history", "history-status", "history-prev", "history-next", "history-page", "key-dialog", "key-form", "api-key-provider", "api-key-input", "api-key-label", "key-dialog-title", "key-dialog-note", "key-error", "cancel-key"];
 ids.push("theme-switch", "expand-prompt", "back-to-prompt", "modifier-key", "council-config",
-  "selection-count", "selection-help", "chair-info", "chair-name");
+  "selection-count", "selection-help", "chair-info", "chair-name", "use-question", "view-run");
 const el = Object.fromEntries(ids.map((id) => [id, document.getElementById(id)]));
 const setStatus = (message) => { el.status.textContent = message || ""; };
 const setConnectionStatus = (message) => { el["connection-status"].textContent = message || ""; };
@@ -32,10 +32,11 @@ el["expand-prompt"].addEventListener("click", () => {
   button.setAttribute("aria-label", button.title);
   el.prompt.focus();
 });
-el["back-to-prompt"].addEventListener("click", () => {
+function showPrompt() {
   el.prompt.focus({ preventScroll: true });
   el.prompt.scrollIntoView({ block: "center" });
-});
+}
+el["back-to-prompt"].addEventListener("click", showPrompt);
 
 // The launch token lives in this origin's storage and signs each request; it
 // is never sent (see sessionFetch). A cookie would also reach any other port on
@@ -110,7 +111,10 @@ function drawerOpen(drawer, trigger, returnTo = trigger) {
 }
 function drawerClose(drawer, restoreFocus = true) {
   if (activeDrawer !== drawer) return;
-  if (drawer === el["history-drawer"]) cancelHistoryRequests();
+  if (drawer === el["history-drawer"]) {
+    cancelHistoryRequests();
+    if (unseenRun?.result.id != null) unseenRun = null; // now on the open page
+  }
   activeDrawer = null;
   pageParts.forEach((part) => { part.inert = false; });
   document.body.classList.remove("modal-open");
@@ -163,8 +167,39 @@ async function copyText(text, button) {
 function savedJson(key) {
   try { return JSON.parse(storageGet(key)); } catch { return null; }
 }
-function persistSelection() {
-  storageSet(STORAGE_KEYS.selected, JSON.stringify({ version: 2, providers: state.selection }));
+// Site storage holds the latest choice of any tab. This tab's own copy serves
+// only while storage is unavailable or could not keep it.
+let selectionSaved = true;
+function persistSelection(providers) {
+  state.selection = providers;
+  const value = JSON.stringify({ version: 2, providers });
+  storageSet(STORAGE_KEYS.selected, value);
+  selectionSaved = storageGet(STORAGE_KEYS.selected) === value;
+}
+function readSelection() {
+  const saved = selectionSaved ? savedJson(STORAGE_KEYS.selected) : null;
+  return migrateSelection(saved ?? (state.selection && { version: 2, providers: state.selection }), state.councilors);
+}
+// Changes one provider's choice and leaves the others exactly as stored, even a
+// model that this tab, opened before the council's seats changed, cannot show.
+function chooseModel(provider, model) {
+  const saved = selectionSaved ? savedJson(STORAGE_KEYS.selected) : null;
+  const stored = saved?.version === 2 && typeof saved.providers === "object" ? saved.providers : null;
+  persistSelection({ ...(stored ?? readSelection()), [provider]: model });
+  state.selection = readSelection();
+  showSelection();
+}
+function showSelection() {
+  for (const chip of el["councilor-picks"].querySelectorAll(".chip")) {
+    chip.setAttribute("aria-pressed", String(!chip.disabled && state.selection[chip.dataset.provider] === chip.dataset.model));
+  }
+  renderRoles();
+}
+// Another tab changed a choice.
+function selectionChanged() {
+  if (!state.selection) return;
+  state.selection = readSelection();
+  showSelection();
 }
 function focusConnection(provider, action = "key") {
   [...el["provider-list"].querySelectorAll("button")].find((button) => button.dataset.focus === `${provider}:${action}`)?.focus();
@@ -184,8 +219,7 @@ async function loadProviders() {
   state.councilors = data.councilors || [];
   state.chair_provider = data.chair_provider;
   state.chair_model = data.chair_model;
-  state.selection = migrateSelection(state.selection ? { version: 2, providers: state.selection } : savedJson(STORAGE_KEYS.selected), state.councilors);
-  persistSelection();
+  persistSelection(readSelection());
   // Saved roles load once the council's seats are known, so a replaced seat the
   // council still holds keeps its role; a later load keeps what is being typed.
   state.roles ??= loadRoles(savedJson(STORAGE_KEYS.roles), state.councilors);
@@ -194,6 +228,16 @@ async function loadProviders() {
   el["vault-recovery"].hidden = !data.vault_error;
   el["vault-error"].textContent = data.vault_error || "";
   if (focused) [...el["provider-list"].querySelectorAll("button")].find((button) => button.dataset.focus === focused)?.focus();
+  showSignInResult();
+}
+// Google sent the browser back here. Its outcome waits for the connections,
+// which confirm a claimed success.
+function showSignInResult() {
+  const message = state.signIn && signInResult(state.signIn, state.providers);
+  state.signIn = null;
+  if (!message) return;
+  setConnectionStatus(message);
+  drawerOpen(el["connections-drawer"], el["open-connections"]);
 }
 function updateCouncilInfo() {
   const count = selectedCouncilors().length;
@@ -258,12 +302,7 @@ function renderPicks() {
       button.disabled = !seat.connected;
       button.setAttribute("aria-pressed", String(seat.connected && state.selection[provider] === seat.model));
       button.title = seat.connected ? seat.model : `${seat.model} · Connect ${name} first`;
-      button.addEventListener("click", () => {
-        state.selection[provider] = button.getAttribute("aria-pressed") === "true" ? null : seat.model;
-        for (const sibling of group.querySelectorAll(".chip")) sibling.setAttribute("aria-pressed", String(sibling.dataset.model === state.selection[provider]));
-        persistSelection();
-        renderRoles();
-      });
+      button.addEventListener("click", () => chooseModel(provider, button.getAttribute("aria-pressed") === "true" ? null : seat.model));
       group.append(button);
     }
     el["councilor-picks"].append(group);
@@ -437,7 +476,10 @@ function renderConnections() {
     }
     if (provider.supports_oauth) {
       const button = action(provider.oauth_ready ? "Sign in with Google" : "OAuth (configure .env)", "oauth", async () => {
+        // Leaving the page cancels a run and clears the editor.
+        if (activeRun && !window.confirm("A council is running. Signing in with Google leaves this page and stops it; usage already incurred may still be billed. Continue?")) return;
         const data = await requestJson("/auth/google/start", { method: "POST" });
+        saveDraft(el.prompt.value);
         window.location.href = data.authorization_url;
       }, true);
       button.disabled = !provider.oauth_ready;
@@ -630,6 +672,7 @@ function replyCard(reply, showRound = false) {
 }
 function renderResults(data) {
   el.results.hidden = false;
+  el["use-question"].hidden = true;
   el["result-question"].textContent = data.prompt || "Question not recorded";
   const warnings = (Array.isArray(data.warnings) ? data.warnings : []).filter((item) => typeof item === "string");
   if (data.persist_error || data.persistence_error) warnings.push(`Not saved to history: ${data.persist_error || data.persistence_error}`);
@@ -681,6 +724,50 @@ el["compare-toggle"].addEventListener("click", () => {
   el["compare-toggle"].setAttribute("aria-pressed", String(!on));
   storageSet(STORAGE_KEYS.compare, on ? "0" : "1");
   applyCompare();
+});
+
+let activeRun = null;
+// What the run in progress last reported. Opening a past deliberation replaces
+// it in the status line.
+let runStatus = "";
+function setRunStatus(message) {
+  runStatus = message;
+  setStatus(message);
+}
+// Finished runs whose results are not on the page wait behind a button, newest
+// first. `unseenRun` is one that was drawn where the user may not have seen it:
+// behind the History drawer, or, if History could not save it, off screen. It
+// joins them when something else is drawn over it.
+let waitingRuns = [];
+let unseenRun = null;
+function setWaitingRuns(runs) {
+  waitingRuns = runs;
+  el["view-run"].hidden = !runs.length;
+}
+function forgetRun(id) {
+  setWaitingRuns(waitingRuns.filter((run) => run.result.id !== id));
+  if (unseenRun?.result.id === id) unseenRun = null;
+}
+function drawOver(result) {
+  if (unseenRun) setWaitingRuns([unseenRun, ...waitingRuns]);
+  unseenRun = null;
+  renderResults(result);
+}
+// Whether the user is on the result already drawn: focus is inside it, or they
+// scrolled until it fills half of the window and Convene is out of view.
+function readingResults() {
+  if (el.results.hidden) return false;
+  return el.results.contains(document.activeElement)
+    || (el["deliberate-btn"].getBoundingClientRect().bottom < 0 && el.results.getBoundingClientRect().top < window.innerHeight / 2);
+}
+el["view-run"].addEventListener("click", () => {
+  const [run, ...others] = waitingRuns;
+  setWaitingRuns(others);
+  drawOver(run.result);
+  state.resultViews++;
+  setStatus(activeRun ? runStatus : run.summary);
+  el.results.focus({ preventScroll: true });
+  el.results.scrollIntoView({ block: "start" });
 });
 
 // `generation` changes with every list load; `navigation` only when the user
@@ -763,6 +850,7 @@ async function loadHistory(focusIndex = null, requestedOffset = historyState.off
         try {
           await requestJson(`/api/history/${item.id}`, { method: "DELETE" })
             .catch((error) => { if (error.status !== 404) throw error; });
+          forgetRun(item.id);
           // Reloading the list must leave a different row's open request alone.
           if (historyState.openId === item.id) cancelHistoryOpen();
           const stayed = navigation === historyState.navigation;
@@ -798,10 +886,29 @@ async function openDeliberation(id) {
   try {
     const data = await requestJson(`/api/history/${id}`, { signal: controller.signal });
     if (generation !== historyState.openGeneration) return;
-    el.prompt.value = data.prompt || "";
-    renderResults(data);
+    const useQuestion = () => {
+      el.prompt.value = data.prompt || "";
+      state.settledPrompt = el.prompt.value.trim();
+      el["use-question"].hidden = true;
+    };
+    // Keep a question that was neither answered nor loaded from History.
+    const draft = el.prompt.value.trim();
+    const keepDraft = draft && draft !== state.settledPrompt && draft !== (data.prompt || "").trim();
+    forgetRun(id);
+    drawOver(data);
+    state.resultViews++;
+    const loaded = "Loaded deliberation from history";
+    const kept = `${loaded}. Your own question is still in the editor.`;
+    if (keepDraft) {
+      el["use-question"].hidden = false;
+      el["use-question"].onclick = () => {
+        useQuestion();
+        if (el.status.textContent === kept) setStatus(loaded);
+        showPrompt();
+      };
+    } else useQuestion();
     drawerClose(el["history-drawer"]);
-    setStatus("Loaded deliberation from history");
+    setStatus(keepDraft ? kept : loaded);
     el.results.focus();
     el.results.scrollIntoView({ behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth", block: "start" });
   } catch (error) {
@@ -826,11 +933,10 @@ for (const [id, direction] of [["history-prev", -1], ["history-next", 1]]) {
   });
 }
 
-let activeRun = null;
 el["cancel-run"].addEventListener("click", () => {
   activeRun?.abort();
   el["cancel-run"].setAttribute("aria-disabled", "true");
-  setStatus("Cancelling council calls…");
+  setRunStatus("Cancelling council calls…");
 });
 el["deliberate-btn"].addEventListener("click", async () => {
   if (activeRun) return;
@@ -838,6 +944,16 @@ el["deliberate-btn"].addEventListener("click", async () => {
   if (!prompt) { setStatus("Enter a question for the council."); el.prompt.focus(); return; }
   const councilors = selectedCouncilors();
   if (!councilors.length) {
+    const refused = () => !el["auth-required"].hidden;
+    // The councilors never loaded: the council was not running, for example.
+    if (!state.providers.length && !refused()) {
+      setStatus("Loading councilors…");
+      try { await loadProviders(); } catch (error) { setStatus(error.message); }
+      if (!state.providers.length && !refused()) return;
+      if (selectedCouncilors().length) { setStatus("Councilors loaded. Press Convene to ask your question."); return; }
+    }
+    // Without the launch link there are no connections to show.
+    if (refused()) { el["auth-required"].focus(); return; }
     const option = el["councilor-picks"].querySelector(".chip:not(:disabled)");
     if (option) {
       setStatus("Select at least one councilor below.");
@@ -849,6 +965,14 @@ el["deliberate-btn"].addEventListener("click", async () => {
     return;
   }
   activeRun = new AbortController();
+  // Assistive tools can press Convene without moving focus out of an earlier
+  // result; focus found there when the run ends means it is being read.
+  if (el.results.contains(document.activeElement)) el["deliberate-btn"].focus();
+  const resultViews = state.resultViews;
+  let reading = false;
+  let drawnRun = null;
+  // Runs saved to History can be opened there; the others exist only here.
+  setWaitingRuns(waitingRuns.filter((run) => run.result.id == null));
   el["deliberate-btn"].setAttribute("aria-disabled", "true");
   el["deliberate-btn"].setAttribute("aria-busy", "true");
   el["cancel-run"].hidden = false;
@@ -861,7 +985,7 @@ el["deliberate-btn"].addEventListener("click", async () => {
   const timer = setInterval(updateElapsed, 1000);
   const seats = new Map();
   let finalData;
-  setStatus("Convening council…");
+  setRunStatus("Convening council…");
   const progressEvent = (event) => {
     if (event.type === "error") throw new Error(event.error || "Deliberation failed");
     if (event.type === "result") { finalData = event.data; return; }
@@ -874,7 +998,7 @@ el["deliberate-btn"].addEventListener("click", async () => {
     row.className = complete ? (event.error || event.reply?.error ? "failed" : "done") : "working";
     const role = !chair && typeof event.role === "string" && event.role ? ` · ${event.role}` : "";
     row.textContent = `${chair ? "Chair" : `Round ${(event.round_index || 0) + 1}`} · ${event.model || event.provider}${role} · ${complete ? (event.error || event.reply?.error ? "failed" : "complete") : "working…"}`;
-    if (chair && !complete) setStatus("Council responses received. Chair is synthesizing…");
+    if (chair && !complete) setRunStatus("Council responses received. Chair is synthesizing…");
   };
   try {
     const response = await apiFetch("/api/deliberate/stream", {
@@ -883,12 +1007,27 @@ el["deliberate-btn"].addEventListener("click", async () => {
       headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
     });
     await readEvents(response, progressEvent);
-    renderResults(finalData);
+    const saved = finalData.id != null;
+    // An answered question can be replaced in the editor if History has it.
+    if (saved) state.settledPrompt = prompt;
+    // An earlier result that was opened during the run, or is being read, stays
+    // on screen; swapping it for this one could pass the new verdict off as the
+    // old question's. Hiding the progress list can scroll a tall window, so the
+    // position is read first.
+    reading = state.resultViews !== resultViews || historyState.openId !== null || readingResults();
     el.progress.hidden = true;
     const count = (finalData.replies || []).filter((reply) => !reply.error && reply.content).length;
-    setStatus(`${count} councilor${count === 1 ? "" : "s"} responded · ${Math.floor((Date.now() - started) / 1000)}s`);
+    const summary = `${count} councilor${count === 1 ? "" : "s"} responded · ${Math.floor((Date.now() - started) / 1000)}s${saved ? "" : ". It was not saved to history."}`;
+    const run = { result: finalData, summary };
+    if (reading) setWaitingRuns([run, ...waitingRuns]);
+    else {
+      drawOver(finalData);
+      drawnRun = run;
+    }
+    setStatus(reading ? `Your run finished: ${summary}` : summary);
   } catch (error) {
     finalData = null;
+    reading = readingResults();
     const cancelled = activeRun.signal.aborted;
     setStatus(cancelled ? "Cancelled. Provider calls were stopped; usage already incurred may still be billed." : error.message || "Something went wrong");
     for (const row of seats.values()) {
@@ -898,15 +1037,19 @@ el["deliberate-btn"].addEventListener("click", async () => {
     }
   } finally {
     clearInterval(timer);
-    const restoreFocus = document.activeElement === el["cancel-run"] || document.activeElement === el["deliberate-btn"] || document.activeElement === document.body;
+    const restoreFocus = document.activeElement === el["cancel-run"] || document.activeElement === el["deliberate-btn"]
+      || (document.activeElement === document.body && !reading);
     activeRun = null;
     el["deliberate-btn"].removeAttribute("aria-disabled");
     el["deliberate-btn"].removeAttribute("aria-busy");
     el["cancel-run"].hidden = true;
-    if (finalData && restoreFocus && !activeDrawer) {
+    if (finalData && !reading && restoreFocus && !activeDrawer) {
       el.results.focus({ preventScroll: true });
       el.results.scrollIntoView({ block: "start" });
-    } else if (restoreFocus && !activeDrawer) el["deliberate-btn"].focus();
+    } else {
+      if (drawnRun && (drawnRun.result.id == null || activeDrawer === el["history-drawer"])) unseenRun = drawnRun;
+      if (restoreFocus && !activeDrawer) el["deliberate-btn"].focus({ preventScroll: reading });
+    }
   }
 });
 el.prompt.addEventListener("keydown", (event) => {
@@ -922,15 +1065,24 @@ if (savedEffort && [...el.effort.options].some((option) => option.value === save
 el.effort.addEventListener("change", () => storageSet(STORAGE_KEYS.effort, el.effort.value));
 el.debate.checked = storageGet(STORAGE_KEYS.debate) === "1";
 el.debate.addEventListener("change", () => storageSet(STORAGE_KEYS.debate, el.debate.checked ? "1" : "0"));
-el.synthesize.addEventListener("change", updateCouncilInfo);
+// On unless turned off here before: each verdict is one more paid call.
+el.synthesize.checked = storageGet(STORAGE_KEYS.synthesize) !== "0";
+el.synthesize.addEventListener("change", () => {
+  storageSet(STORAGE_KEYS.synthesize, el.synthesize.checked ? "1" : "0");
+  updateCouncilInfo();
+});
 if (storageGet(STORAGE_KEYS.compare) === "1") el["compare-toggle"].setAttribute("aria-pressed", "true");
 el["roles-panel"].open = storageGet(STORAGE_KEYS.rolesOpen) === "1";
 el["roles-panel"].addEventListener("toggle", () => storageSet(STORAGE_KEYS.rolesOpen, el["roles-panel"].open ? "1" : "0"));
+const draft = takeDraft();
+if (draft && !el.prompt.value) el.prompt.value = draft;
+// Going Back from Google can restore this page as it was, question included,
+// without running the lines above. The saved copy is then no longer needed.
+window.addEventListener("pageshow", (event) => { if (event.persisted) takeDraft(); });
 const launchToken = takeLaunchToken(window);
 const params = new URLSearchParams(window.location.search);
-if (params.get("connected")) {
-  setConnectionStatus(`${params.get("connected")} connected via OAuth`);
-  drawerOpen(el["connections-drawer"], el["open-connections"]);
+if (params.has("connected") || params.has("google_error")) {
+  state.signIn = params;
   window.history.replaceState({}, "", "/");
 }
 const openLaunchLink = (token) => adoptLaunchToken(token).then(() => loadProviders()).catch((error) => setStatus(error.message));
@@ -950,6 +1102,7 @@ const retryRefused = () => {
 };
 window.addEventListener("storage", (event) => {
   if (event.key === STORAGE_KEYS.session && event.newValue) retryRefused();
+  if (event.key === STORAGE_KEYS.selected) selectionChanged();
   if (event.key === STORAGE_KEYS.roles) rolesChanged();
 });
 window.addEventListener("focus", retryRefused);

@@ -4,7 +4,13 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import (
+    AliasChoices,
+    Field,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 from pydantic.fields import FieldInfo
 from pydantic_settings import (
     BaseSettings,
@@ -145,6 +151,14 @@ class Settings(BaseSettings):
             env_settings,
             dotenv_settings,
             file_secret_settings,
+        )
+
+    @field_validator("openai_model", "anthropic_model", "google_model", "grok_model")
+    @classmethod
+    def blank_means_default(cls, value: str, info: ValidationInfo) -> str:
+        # `OPENAI_MODEL=` in .env would otherwise send requests with no model.
+        return (
+            value.strip() or PROVIDER_DEFAULTS[info.field_name.removesuffix("_model")]
         )
 
     @field_validator("chair_provider", mode="before")

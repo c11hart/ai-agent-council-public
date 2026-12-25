@@ -746,6 +746,9 @@ textarea:focus-visible, a:focus-visible, summary:focus-visible,
 }
 
 .question-heading { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.question-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.5rem; }
+/* Stays in view while a past deliberation is read. */
+#view-run { position: fixed; inset: auto 0 16px; z-index: 1; width: fit-content; margin-inline: auto; box-shadow: var(--shadow); }
 #result-question { font-size: 1.12rem; }
 #verdict-block > header h2 { color: var(--accent); }
 #verdict-meta, .reply .meta { margin-top: 4px; }

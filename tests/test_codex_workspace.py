@@ -25,7 +25,12 @@ from app.providers.cli_runner import (
     private_workspace,
 )
 from app.providers.openai_provider import OpenAIProvider
-from tests.support import HermeticAsyncTestCase, HermeticTestCase, cli_workspace_base
+from tests.support import (
+    HermeticAsyncTestCase,
+    HermeticTestCase,
+    cli_workspace_base,
+    sign_in_codex,
+)
 
 FEATURES = Path(__file__).with_name("fixtures") / "codex-cli-0.144.4-features.txt"
 PARTS = ("ai-agent-council", "cli-work")
@@ -59,6 +64,11 @@ if args[:2] == ["features", "list"]:
     sys.stdout.write(listing)
     sys.exit(0)
 pathlib.Path(f"{here}.exec").write_text(json.dumps(args))
+home = pathlib.Path(os.environ["HOME"])
+pathlib.Path(f"{here}.home").write_text(json.dumps({
+    "cwd": os.getcwd(), "home": str(home), "codex_home": os.environ.get("CODEX_HOME"),
+    "files": sorted(str(p.relative_to(home)) for p in home.rglob("*") if p.is_file()),
+}))
 known = {line.split()[0] for line in listing.splitlines() if line.strip()}
 with_value = {"--disable", "--enable", "-c", "-o", "--output-last-message", "-s", "-m"}
 overrides, out, i = {}, None, 1
@@ -115,6 +125,7 @@ class CodexSubscriptionTests(HermeticAsyncTestCase):
             json.dumps({"features": str(listing), "keys": STRICT_CONFIG_KEYS, **setup})
         )
         get_settings().codex_cli = str(script)
+        sign_in_codex()
         return script
 
     async def _ask(self, fake: Path):
@@ -170,6 +181,46 @@ class CodexSubscriptionTests(HermeticAsyncTestCase):
             self.assertIn("unknown configuration field", old.stderr)
             self.assertEqual(self._run_fake(fake, Path(inside)).returncode, 0)
             self.assertIn("PLANTED", (Path(inside) / "out.txt").read_text())
+
+    async def test_each_call_runs_in_a_home_that_holds_only_the_login(self):
+        """F20 of the December 24 review, through the provider."""
+        fake = self._fake_codex()
+        personal = Path.home() / ".codex"
+        (personal / "AGENTS.md").write_text("PERSONAL")
+        (personal / "skills" / "mine").mkdir(parents=True)
+        (personal / "skills" / "mine" / "SKILL.md").write_text("PERSONAL")
+        reply = await self._ask(fake)
+        self.assertTrue(reply.ok, reply.error)
+        seen = json.loads(Path(f"{fake}.home").read_text())
+        home = Path(seen["home"])
+        self.assertTrue(home.resolve().is_relative_to(Path(seen["cwd"]).resolve()))
+        self.assertEqual(Path(seen["codex_home"]), home / ".codex")
+        self.assertEqual(seen["files"], [".codex/auth.json"])
+
+    async def test_a_version_managers_launcher_still_finds_codex(self):
+        """Volta, asdf, mise and proto look for the program under HOME."""
+        real = self._fake_codex()
+        for folder in (".volta/bin", ".other/bin"):
+            program = Path.home() / folder / "codex-program"
+            program.parent.mkdir(parents=True)
+            program.write_text(f'#!/bin/sh\nexec "{real}" "$@"\n')
+            program.chmod(0o755)
+        launcher = self.isolated_root / "bin" / "launcher"
+        launcher.write_text(
+            '#!/bin/sh\nexec "${VOLTA_HOME:-$HOME/.volta}/bin/codex-program" "$@"\n'
+        )
+        launcher.chmod(0o755)
+        get_settings().codex_cli = str(launcher)
+        reply = await self._ask(launcher)
+        self.assertTrue(reply.ok, reply.error)
+        moved = self.isolated_root / "volta"
+        (Path.home() / ".volta").rename(moved)
+        with patch.dict(os.environ, {"VOLTA_HOME": str(moved)}):
+            self.assertTrue((await self._ask(launcher)).ok)
+        # One that cannot start in the empty home is refused when connecting.
+        launcher.write_text('#!/bin/sh\nexec "$HOME/.other/bin/codex-program" "$@"\n')
+        with self.assertRaisesRegex(RuntimeError, "Cannot list Codex features"):
+            codex_features(str(launcher))
 
     async def test_council_instructions_are_codex_developer_instructions(self):
         fake = self._fake_codex()

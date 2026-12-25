@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import secrets
 import time
 from collections import OrderedDict
@@ -19,6 +20,61 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/generative-language.retriever",
     "https://www.googleapis.com/auth/cloud-platform",
 ]
+
+
+class OAuthError(ValueError):
+    """A failed sign-in. The page shows its own text for `code`: the redirect
+    back to it is an address anyone can write, so it carries no message."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def _clean_api_key(value: str) -> str:
+    """A key as it must appear in an HTTP header.
+
+    A key copied from a web page can bring along a line break, a space or a
+    lookalike character. HTTP clients refuse to send it, with an error that
+    quotes the whole header. The message never repeats the value.
+    """
+    value = value.strip()
+    if not value:
+        raise ValueError("API key cannot be blank")
+    if not re.fullmatch(r"[!-~]+", value):
+        raise ValueError(
+            "This API key contains a space, a line break or a character that keys never use. Copy it again from the provider."
+        )
+    return value
+
+
+def _token_error(response: httpx.Response) -> str:
+    """Google's own reason for refusing a token request, short and printable."""
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    parts = (
+        [data.get(name) for name in ("error", "error_description")]
+        if isinstance(data, dict)
+        else []
+    )
+    text = ": ".join(part for part in parts if isinstance(part, str))
+    text = "".join(char if char.isprintable() else " " for char in text)[:300]
+    return f"HTTP {response.status_code}" + (f" ({text})" if text.strip() else "")
+
+
+async def _account_email(client: httpx.AsyncClient, access_token: str) -> str:
+    """The address shown on the connection. The sign-in works without it."""
+    try:
+        response = await client.get(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {access_token}"},
+        )
+        email = response.json().get("email") if response.status_code == 200 else ""
+    except (httpx.HTTPError, ValueError, AttributeError):
+        return ""
+    return email if isinstance(email, str) else ""
 
 
 class GoogleOAuthAdapter(AuthAdapter):
@@ -89,42 +145,54 @@ class GoogleOAuthAdapter(AuthAdapter):
 
     async def finish_oauth(self, code: str, state: str) -> ProviderCredential:
         created_at = self._pending.pop(state, None)
-        if created_at is None:
-            raise ValueError("Invalid or expired OAuth state")
         s = get_settings()
-        if time.monotonic() - created_at > s.google_oauth_state_ttl_seconds:
-            raise ValueError("Invalid or expired OAuth state")
+        if (
+            created_at is None
+            or time.monotonic() - created_at > s.google_oauth_state_ttl_seconds
+        ):
+            raise OAuthError("expired", "Invalid or expired OAuth state")
         generation = self._connection_generation
         async with httpx.AsyncClient(timeout=30.0) as client:
-            token_resp = await client.post(
-                "https://oauth2.googleapis.com/token",
-                data={
-                    "code": code,
-                    "client_id": s.google_client_id,
-                    "client_secret": s.google_client_secret,
-                    "redirect_uri": s.google_redirect_uri,
-                    "grant_type": "authorization_code",
-                },
-            )
-            token_resp.raise_for_status()
-            tokens: dict[str, Any] = token_resp.json()
-
-            email = ""
-            if tokens.get("access_token"):
-                userinfo = await client.get(
-                    "https://www.googleapis.com/oauth2/v3/userinfo",
-                    headers={"Authorization": f"Bearer {tokens['access_token']}"},
+            try:
+                token_resp = await client.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={
+                        "code": code,
+                        "client_id": s.google_client_id,
+                        "client_secret": s.google_client_secret,
+                        "redirect_uri": s.google_redirect_uri,
+                        "grant_type": "authorization_code",
+                    },
                 )
-                if userinfo.status_code == 200:
-                    email = (userinfo.json() or {}).get("email") or ""
+            except httpx.HTTPError as exc:
+                raise OAuthError(
+                    "unreachable", f"Google did not answer: {type(exc).__name__}"
+                ) from exc
+            if token_resp.is_error:
+                raise OAuthError(
+                    "rejected", f"Google refused it: {_token_error(token_resp)}"
+                )
+            try:
+                tokens: Any = token_resp.json()
+            except ValueError:
+                tokens = None
+            # Store refresh token as primary secret when present; fall back to access token.
+            secret = (
+                tokens.get("refresh_token") or tokens.get("access_token")
+                if isinstance(tokens, dict)
+                else None
+            )
+            if not secret:
+                raise OAuthError(
+                    "rejected", "Google OAuth did not return usable tokens"
+                )
+            access_token = tokens.get("access_token")
+            email = await _account_email(client, access_token) if access_token else ""
 
-        # Store refresh token as primary secret when present; fall back to access token.
-        secret = tokens.get("refresh_token") or tokens.get("access_token") or ""
-        if not secret:
-            raise ValueError("Google OAuth did not return usable tokens")
         if generation != self._connection_generation:
-            raise ValueError(
-                "The Google connection changed during sign-in. Start Google sign-in again."
+            raise OAuthError(
+                "changed",
+                "The Google connection changed during sign-in. Start Google sign-in again.",
             )
 
         return ProviderCredential(
@@ -144,13 +212,10 @@ class GoogleOAuthAdapter(AuthAdapter):
         )
 
     def from_api_key(self, api_key: str, label: str = "") -> ProviderCredential:
-        api_key = api_key.strip()
-        if not api_key:
-            raise ValueError("API key cannot be blank")
         return ProviderCredential(
             provider=self.provider,
             mode=AuthMode.API_KEY,
-            secret=api_key,
+            secret=_clean_api_key(api_key),
             label=label.strip() or "Google AI Studio authorization key",
             metadata={},
         )
@@ -187,13 +252,10 @@ class ApiKeyOnlyAdapter(AuthAdapter):
         raise NotImplementedError(f"{self.display_name} does not support OAuth yet")
 
     def from_api_key(self, api_key: str, label: str = "") -> ProviderCredential:
-        api_key = api_key.strip()
-        if not api_key:
-            raise ValueError("API key cannot be blank")
         return ProviderCredential(
             provider=self.provider,
             mode=AuthMode.API_KEY,
-            secret=api_key,
+            secret=_clean_api_key(api_key),
             label=label.strip() or f"{self.display_name} API key",
             metadata={},
         )

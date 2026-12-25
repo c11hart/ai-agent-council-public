@@ -26,7 +26,12 @@ from app.providers.anthropic_provider import AnthropicProvider
 from app.providers.google_provider import GoogleProvider
 from app.providers.grok_provider import GrokProvider
 from app.providers.openai_provider import OpenAIProvider
-from tests.support import HermeticAsyncTestCase, HermeticTestCase, mock_provider_http
+from tests.support import (
+    HermeticAsyncTestCase,
+    HermeticTestCase,
+    mock_provider_http,
+    sign_in_codex,
+)
 
 CODEX_FEATURES = Path(__file__).with_name("fixtures") / "codex-cli-0.144.4-features.txt"
 
@@ -123,7 +128,9 @@ class ApiTests(HermeticAsyncTestCase):
             [(c["provider"], c["model"], c["label"]) for c in choices],
             [
                 ("anthropic", "claude-opus-5-5", "Claude Opus 5.5"),
+                ("anthropic", "claude-opus-5-6", "Claude Opus 5.6"),
                 ("anthropic", "claude-fable-5-2", "Claude Fable 5.2"),
+                ("anthropic", "claude-sonnet-5-6", "Claude Sonnet 5.6"),
                 ("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5"),
                 ("anthropic", "claude-haiku-5-5", "Claude Haiku 5.5"),
                 ("openai", "gpt-6.2-sol", "GPT-6.2 Sol"),
@@ -138,7 +145,12 @@ class ApiTests(HermeticAsyncTestCase):
         )
         self.assertEqual(
             [c["model"] for c in choices if not c["default_seat"]],
-            ["claude-haiku-5-5", "gemini-4-neon"],
+            [
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "claude-haiku-5-5",
+                "gemini-4-neon",
+            ],
         )
         self.assertEqual(
             [(c["provider"], c["model"]) for c in choices if c["default_seat"]],
@@ -650,6 +662,7 @@ class CliSubscriptionModeTests(HermeticAsyncTestCase):
         )
         script.chmod(0o755)
         get_settings().codex_cli = str(script)
+        sign_in_codex()
         return script
 
     async def test_claude_cli_path(self) -> None:
@@ -898,6 +911,7 @@ class CliSubscriptionModeTests(HermeticAsyncTestCase):
             )
             fake.chmod(0o755)
             get_settings().codex_cli = str(fake)
+            sign_in_codex()
             cred = ProviderCredential(
                 provider="openai", mode=AuthMode.SESSION, secret=str(fake)
             )
@@ -908,6 +922,7 @@ class CliSubscriptionModeTests(HermeticAsyncTestCase):
             )
             self.assertFalse(reply.ok)
             assert reply.error is not None
+            self.assertIn("produced no message", reply.error)
             self.assertIn("codex login", reply.error)
 
     async def test_connect_cli_route(self) -> None:
@@ -1319,10 +1334,10 @@ class PricingTests(HermeticTestCase):
         from app import pricing
 
         for model, standard, threshold, long_rate in (
-            ("gpt-6.3-astra", (8, 40), 272_001, (16, 80)),
-            ("gpt-6.2-sol", (2, 10), 272_001, (4, 20)),
-            ("gpt-6.1-terra", (1, 5), 272_001, (2, 10)),
-            ("gpt-6-luna", (0.10, 0.50), 272_001, (0.20, 1)),
+            ("gpt-6.3-astra", (8, 40), 272_001, (16, 60)),
+            ("gpt-6.2-sol", (2, 10), 272_001, (4, 15)),
+            ("gpt-6.1-terra", (1, 5), 272_001, (2, 7.50)),
+            ("gpt-6-luna", (0.10, 0.50), 272_001, (0.20, 0.75)),
             ("claude-haiku-5-5", (0.10, 0.50), 100_001, (0.50, 2.50)),
             ("grok-4.7", (2, 6), 200_000, (4, 12)),
         ):

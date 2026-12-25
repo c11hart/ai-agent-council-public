@@ -227,8 +227,8 @@ class ConnectionChangeTests(HermeticAsyncTestCase):
                     finally:
                         release.set()
                     response = await asyncio.wait_for(callback, 2)
-                self.assertEqual(response.status_code, 400)
-                self.assertIn("connection changed", response.json()["detail"])
+                self.assertEqual(response.status_code, 307)
+                self.assertEqual(response.headers["location"], "/?google_error=changed")
                 self.assertEqual(self.vault.get("google"), expected)
 
     async def test_connection_changes_invalidate_not_yet_started_callbacks(self):
@@ -244,8 +244,8 @@ class ConnectionChangeTests(HermeticAsyncTestCase):
 
                 with mock_provider_http(handler):
                     response = await self._callback(state)
-                self.assertEqual(response.status_code, 400)
-                self.assertIn("OAuth state", response.json()["detail"])
+                self.assertEqual(response.status_code, 307)
+                self.assertEqual(response.headers["location"], "/?google_error=expired")
                 self.assertEqual(self.vault.get("google"), expected)
 
     async def test_disconnect_cancels_sign_in_even_without_saved_connection(self):
@@ -259,11 +259,10 @@ class ConnectionChangeTests(HermeticAsyncTestCase):
             return self._google_response(request)
 
         # Google would accept the code, so only the cancelled state can stop
-        # the sign-in (the network guard's error would also become a 400).
+        # the sign-in (the network guard's error would also end it).
         with mock_provider_http(handler):
             callback = await self._callback(state)
-        self.assertEqual(callback.status_code, 400)
-        self.assertIn("OAuth state", callback.json()["detail"])
+        self.assertEqual(callback.headers["location"], "/?google_error=expired")
         self.assertEqual(exchanges, [])
         self.assertIsNone(self.vault.get("google"))
 
@@ -282,11 +281,11 @@ class ConnectionChangeTests(HermeticAsyncTestCase):
             try:
                 await asyncio.wait_for(started.wait(), 2)
                 second = await self._callback(second_state, "new")
-                self.assertEqual(second.status_code, 307)
+                self.assertEqual(second.headers["location"], "/?connected=google")
             finally:
                 release.set()
             stale = await asyncio.wait_for(first, 2)
-        self.assertEqual(stale.status_code, 400)
+        self.assertEqual(stale.headers["location"], "/?google_error=changed")
         saved = self.vault.get("google")
         self.assertEqual(saved.mode, AuthMode.OAUTH)
         self.assertEqual(saved.secret, "refresh-new")
@@ -305,10 +304,10 @@ class ConnectionChangeTests(HermeticAsyncTestCase):
 
         with mock_provider_http(handler):
             callback = await self._callback(state, "valid")
-        self.assertEqual(callback.status_code, 307)
+        self.assertEqual(callback.headers["location"], "/?connected=google")
         self.assertEqual(self.vault.get("google").secret, "refresh-valid")
         replay = await self._callback(state, "valid")
-        self.assertEqual(replay.status_code, 400)
+        self.assertEqual(replay.headers["location"], "/?google_error=expired")
 
 
 class FallbackCouncilorTests(HermeticAsyncTestCase):

@@ -16,7 +16,13 @@ DEFAULT_CHAIR = "gpt-6.3-astra"
 MODELS = {
     "anthropic": (
         Model("claude-opus-5-5", "Claude Opus 5.5", (4.0, 20.0)),
+        # Opt-in: Opus 5.6 rejects requests from organizations without 30-day
+        # data retention.
+        Model("claude-opus-5-6", "Claude Opus 5.6", (4.0, 20.0), default_seat=False),
         Model("claude-fable-5-2", "Claude Fable 5.2", (8.0, 40.0)),
+        Model(
+            "claude-sonnet-5-6", "Claude Sonnet 5.6", (2.0, 10.0), default_seat=False
+        ),
         Model("claude-sonnet-5-5", "Claude Sonnet 5.5", (2.0, 10.0)),
         Model("claude-haiku-5-5", "Claude Haiku 5.5", (0.10, 0.50), default_seat=False),
     ),

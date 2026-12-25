@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import errno
 import ipaddress
+import os
 import socket
 import sys
 from pathlib import Path
@@ -61,8 +62,9 @@ def _announce_other_launcher() -> None:
         _launch_announced = True
         print(
             "AI Agent Council: started without `python -m app.main`, so no launch "
-            "link is printed. Open the address this server listens on, followed by "
-            f"/#token= and the token in {launch.DATA_DIR / launch.TOKEN_FILE}.",
+            "link is printed. Open the address this server listens on, such as "
+            "http://127.0.0.1:8000 and not localhost, followed by /#token= and the "
+            f"token in {launch.DATA_DIR / launch.TOKEN_FILE}.",
             flush=True,
         )
 
@@ -90,11 +92,26 @@ class _BindError(Exception):
     pass
 
 
+def _answers(address: str, port: int) -> bool:
+    """Whether a process already accepts connections at this address."""
+    family = socket.AF_INET6 if ":" in address else socket.AF_INET
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as probe:
+            probe.settimeout(1)
+            probe.connect((address, port))
+    except OSError:
+        return False
+    return True
+
+
 def _bind_listeners(host: str, port: int, backlog: int = 2048) -> list[socket.socket]:
     """Bind and listen on every address for HOST before the link is printed.
 
     A second loopback family that this machine lacks is skipped; one that is
-    already in use is an error, like the configured address itself.
+    already in use is an error, like the configured address itself. macOS lets
+    these addresses be bound over the same user's listener on all interfaces,
+    which would then answer here again once the council stops, so an address
+    that already answers counts as in use.
     """
     sockets: list[socket.socket] = []
     try:
@@ -102,6 +119,8 @@ def _bind_listeners(host: str, port: int, backlog: int = 2048) -> list[socket.so
             family = socket.AF_INET6 if ":" in address else socket.AF_INET
             sock = None
             try:
+                if port and _answers(address, port):
+                    raise OSError(errno.EADDRINUSE, os.strerror(errno.EADDRINUSE))
                 sock = socket.socket(family, socket.SOCK_STREAM)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                 if family == socket.AF_INET6:
@@ -205,6 +224,8 @@ def create_app(
     app.state.templates = Jinja2Templates(directory=str(APP_DIR / "templates"))
     app.state.launch_token = launch.load_or_create_launch_token()
     app.state.launch_challenges = launch.Challenges()
+    # Only main() binds both addresses that `localhost` reaches.
+    app.state.holds_localhost = not announce
     if announce:
         _announce_other_launcher()
 

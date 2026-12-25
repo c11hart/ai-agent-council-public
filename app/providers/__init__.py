@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import quote
 
 import httpx
 
-from app.auth import ProviderCredential
+from app.auth import AuthMode, ProviderCredential
 
 _MODEL_ERRORS = frozenset(
     {
@@ -27,9 +29,7 @@ _MODEL_ERRORS = frozenset(
 # The orchestrator owns one mutable observer per task. Providers update it as
 # soon as usage is visible, so an outer deadline can preserve billing even when
 # cancellation interrupts response cleanup before complete() returns.
-call_usage: ContextVar[dict[str, int | str] | None] = ContextVar(
-    "call_usage", default=None
-)
+call_usage: ContextVar[dict[str, Any] | None] = ContextVar("call_usage", default=None)
 
 
 @dataclass
@@ -49,12 +49,78 @@ class CallBudget:
 call_budget: ContextVar[CallBudget | None] = ContextVar("call_budget", default=None)
 
 
+_REDACTED = "[redacted]"
+# Shorter values are not real credentials, and replacing them would mangle text.
+_MIN_SECRET = 8
+
+
+def redact(text: str, credential: ProviderCredential) -> str:
+    """Remove the connection's own secrets from text shown to the user or saved.
+
+    Error text can repeat them: HTTP clients quote an illegal header value, and
+    some vendor errors echo the key or a URL that holds it. A CLI connection's
+    `secret` is only the path of its binary.
+    """
+    if credential.mode == AuthMode.SESSION:
+        return text
+    values = {
+        str(value).strip()
+        for value in (
+            credential.secret,
+            credential.metadata.get("access_token"),
+            credential.metadata.get("refresh_token"),
+        )
+        if value
+    }
+    forms = {
+        form
+        for value in values
+        for form in (
+            value,
+            quote(value, safe=""),
+            json.dumps(value)[1:-1],
+            repr(value)[1:-1],
+            repr(value.encode("utf-8", "replace"))[2:-1],
+        )
+        if len(form) >= _MIN_SECRET
+    }
+    for form in sorted(forms, key=len, reverse=True):
+        text = text.replace(form, _REDACTED)
+        # Providers cap error text, which can cut a secret at the very end.
+        for size in range(min(len(form) - 1, len(text)), _MIN_SECRET - 1, -1):
+            if text.endswith(form[:size]):
+                text = text[:-size] + _REDACTED
+                break
+    return text
+
+
+@dataclass(frozen=True)
+class BilledAttempt:
+    """Tokens one model charged for within a single provider call."""
+
+    model: str
+    input_tokens: int
+    output_tokens: int
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "model": self.model,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+        }
+
+
 def record_usage(
-    input_tokens: int, output_tokens: int, model: str | None = None
+    input_tokens: int,
+    output_tokens: int,
+    model: str | None = None,
+    details: dict[str, Any] | None = None,
 ) -> None:
     observer = call_usage.get()
     if observer is not None:
         observer.update(input_tokens=input_tokens, output_tokens=output_tokens)
+        if details:
+            observer["details"] = details
         if model:
             observer["model"] = model
 
@@ -69,6 +135,12 @@ class InferenceUsage:
     input_tokens: int = 0
     output_tokens: int = 0
     model: str | None = None
+    # Set only when the token counts above, which are the sum of these, cannot
+    # be priced at `model`'s rate: several models charged for one call, or only
+    # one that declined and handed over to `model`.
+    attempts: list[BilledAttempt] = field(default_factory=list)
+    # The provider reported tokens without saying whether it charges for them.
+    uncertain: bool = False
 
     def record(
         self,
@@ -82,12 +154,35 @@ class InferenceUsage:
         self.output_tokens = output_tokens
         self.model = model if isinstance(model, str) and model.strip() else None
         self.has_final_usage = final
-        record_usage(input_tokens, output_tokens, self.model)
+        record_usage(input_tokens, output_tokens, self.model, self.cost_details())
 
-    def error_details(self, exc: Exception) -> dict[str, bool]:
+    def record_attempts(
+        self, attempts: Sequence[BilledAttempt], model: str, *, uncertain: bool
+    ) -> None:
+        """Final usage of a call in which more than one model may have run."""
+        one_rate = len(attempts) < 2 and all(item.model == model for item in attempts)
+        self.attempts = [] if one_rate else list(attempts)
+        self.uncertain = uncertain
+        self.record(
+            sum(attempt.input_tokens for attempt in attempts),
+            sum(attempt.output_tokens for attempt in attempts),
+            model,
+            final=True,
+        )
+
+    def cost_details(self) -> dict[str, Any]:
+        """`ProviderReply.raw` entries the cost estimate needs."""
+        details: dict[str, Any] = {}
+        if self.attempts:
+            details["billed_attempts"] = [item.to_dict() for item in self.attempts]
+        if self.uncertain:
+            details["usage_unknown"] = True
+        return details
+
+    def error_details(self, exc: Exception) -> dict[str, Any]:
         # SDKs expose provider-specific codes under different names. Keep
         # model failures recognizable even if the human message is generic.
-        details = {}
+        details = self.cost_details()
         for field_name in ("code", "type", "status"):
             code = getattr(exc, field_name, None)
             if self.started and isinstance(code, str) and code.lower() in _MODEL_ERRORS:

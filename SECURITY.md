@@ -23,6 +23,6 @@ Treat output from a model as untrusted. Check any links or commands before using
 
 ## Subscription and OAuth connections
 
-Subscription mode launches local vendor programs that can read their own login files. Use trusted executables and private home and cache directories. Avoid groups that grant other users write access to those paths. The workspace checks permit group-writable ancestors.
+Subscription mode launches local vendor programs that can read their own login files. Council turns off their file attachments, personal instructions and skills where the vendor allows it, so an `@path` in a question or in another model's answer does not add that file to the prompt. Use trusted executables and private home and cache directories. Avoid groups that grant other users write access to those paths. The workspace checks permit group-writable ancestors.
 
 Google's Antigravity CLI uses a writable temporary workspace and receives the transcript through process arguments. Other local users may be able to see it. Use the Gemini API for sensitive prompts. Google OAuth requests offline access and the Google Cloud platform scope. Review the requested permissions before connecting.

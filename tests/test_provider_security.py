@@ -27,6 +27,7 @@ from tests.support import (
     HermeticTestCase,
     cli_workspace_base,
     mock_provider_http,
+    sign_in_codex,
 )
 
 
@@ -162,6 +163,7 @@ class ProviderSecurityTests(HermeticAsyncTestCase):
             return ""
 
         credential = ProviderCredential("openai", AuthMode.SESSION, "/obsolete/codex")
+        sign_in_codex()
         with (
             patch(
                 "app.providers.openai_provider.resolve_cli", return_value="/new/codex"
@@ -248,6 +250,7 @@ class ProviderSecurityTests(HermeticAsyncTestCase):
             {
                 "ENABLE_CLAUDEAI_MCP_SERVERS": "false",
                 "CLAUDE_CODE_DISABLE_CLAUDE_MDS": "1",
+                "CLAUDE_CODE_DISABLE_ATTACHMENTS": "1",
             },
         )
 

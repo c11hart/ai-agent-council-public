@@ -523,7 +523,7 @@ class LaunchSessionApiTests(HermeticAsyncTestCase):
         self.assertNotRegex(page.text, r"(?i)<script>|<style|\sstyle=|\son[a-z]+=")
         self.assertEqual(
             re.findall(r'<script[^>]*src="([^"]+)"', page.text),
-            ["/static/js/app.js?v=2026122001"],
+            ["/static/js/app.js?v=2026122401"],
         )
 
     async def test_bearer_token_grants_access_and_no_response_sets_a_cookie(self):
@@ -1051,16 +1051,20 @@ class GoogleCallbackTests(HermeticAsyncTestCase):
         refused = await self.returning.post("/auth/google/start")
         self.assertEqual(refused.status_code, 401)
         with mock_provider_http(handler):
-            for params in (
-                {"code": "attacker", "state": "guessed"},
-                {"code": "attacker", "state": ""},
-                {"error": "access_denied"},
+            for params, code in (
+                ({"code": "attacker", "state": "guessed"}, "expired"),
+                ({"code": "attacker", "state": ""}, "failed"),
+                ({"error": "access_denied"}, "cancelled"),
+                ({"error": "<b>Call 555</b>"}, "failed"),
             ):
                 with self.subTest(params=params):
                     callback = await self.returning.get(
                         "/auth/google/callback", params=params
                     )
-                    self.assertEqual(callback.status_code, 400)
+                    self.assertEqual(callback.status_code, 307)
+                    self.assertEqual(
+                        callback.headers["location"], f"/?google_error={code}"
+                    )
         self.assertEqual(outbound, [])
         self.assertEqual(self.vault.get("google").secret, "AIza-VICTIM")
 

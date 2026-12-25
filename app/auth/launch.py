@@ -21,6 +21,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import os
 import re
 import secrets
@@ -172,22 +173,43 @@ def request_target(scope) -> str:
     return f"{path}?{query}" if query else path
 
 
-def served_host(request) -> str | None:
-    """The Host header, if its port is the one this connection reached.
+# What `localhost` means to a browser.
+_LOCALHOST = frozenset(map(ipaddress.ip_address, ("127.0.0.1", "::1")))
 
-    The page signs the host it was loaded from. A listener on another port that
-    relayed the page's challenge or request here would have to name that port,
-    which is not the council's, so its relayed proofs are refused.
+
+def _reached(hostname: str | None, address: str) -> bool:
+    """Whether a connection to `hostname` arrives at the listening `address`."""
+    try:
+        listening = ipaddress.ip_address(address)
+        if hostname == "localhost":
+            return listening in _LOCALHOST
+        return ipaddress.ip_address(hostname or "") == listening
+    except ValueError:
+        # An in-process client has a name in place of a listening address.
+        return hostname == address
+
+
+def served_host(request) -> str | None:
+    """The Host header, if it names the address and port this connection reached.
+
+    The page signs the host it was loaded from. A listener on another port or
+    loopback address that relayed the page's challenge or request here would
+    have to name its own, which is not the council's, so its relayed proofs are
+    refused. `localhost` names both loopback addresses, so it counts only when
+    the council holds both; otherwise another account may listen on the other.
     """
     host = request.headers.get("host", "")
     server = request.scope.get("server")
     try:
-        port = urlsplit("http://" + host).port or 80
+        parts = urlsplit("http://" + host)
+        port = parts.port or 80
     except ValueError:
         return None
     if not host or not server or server[1] != port:
         return None
-    return host
+    if parts.hostname == "localhost" and not request.app.state.holds_localhost:
+        return None
+    return host if _reached(parts.hostname, server[0]) else None
 
 
 class Challenges:
